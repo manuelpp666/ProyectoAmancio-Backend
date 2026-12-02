@@ -137,6 +137,17 @@ ETIQUETAS = {
 
 VERBOS = {"agregar": "agregar", "editar": "editar", "eliminar": "eliminar", "ver": "entrar"}
 
+# Pestañas cuyas casillas tienen nombre propio en el panel (`nombresAcciones`
+# en src/config/permisos.ts). El aviso de rechazo usa el mismo nombre que ve
+# quien reparte los permisos, para que sepa exactamente qué casilla marcar.
+VERBOS_POR_PESTANA = {
+    "tramites_finanzas.recaudacion": {
+        "agregar": "agregar pagos",
+        "editar": "cobrar y editar pagos",
+        "eliminar": "eliminar pagos",
+    },
+}
+
 
 def _copiar(plantilla, valor: bool):
     """Reproduce la forma del catálogo con todas sus hojas en `valor`."""
@@ -235,7 +246,8 @@ def _mensaje(ruta) -> str:
             break
     etiqueta = etiqueta or "este apartado"
     if accion:
-        return (f"No tienes permiso para {VERBOS[accion]} en «{etiqueta}». "
+        verbo = VERBOS_POR_PESTANA.get(".".join(lugar), {}).get(accion, VERBOS[accion])
+        return (f"No tienes permiso para {verbo} en «{etiqueta}». "
                 "Pídeselo a quien administra los permisos del panel.")
     return (f"No tienes permiso para modificar «{etiqueta}». "
             "Pídeselo a quien administra los permisos del panel.")

@@ -21,6 +21,8 @@ from fastapi import Request
 from sqlalchemy import desc
 from sqlalchemy.orm import Session
 
+from app.core.util.password import verify_password
+
 from .models import IntentoAcceso, SolicitudAcceso
 
 # Cuánto se mira hacia atrás.
@@ -47,6 +49,64 @@ def ip_de(request: Request) -> Optional[str]:
     if real:
         return real.strip()[:45]
     return getattr(getattr(request, "client", None), "host", None)
+
+
+# ---------------------------------------------------------------------------
+# Por qué falló una contraseña
+# ---------------------------------------------------------------------------
+#
+# El registro NO guarda lo que la persona escribió: una tabla con contraseñas
+# casi correctas sería un regalo para quien la lea (son la clave de verdad con
+# una letra cambiada, y la gente repite contraseñas entre el campus, el correo
+# y el banco). En su lugar se guarda QUÉ TIPO de error fue, comprobándolo en el
+# momento contra el hash, y lo escrito se olvida al terminar la petición.
+#
+# A la pantalla de login no se le cuenta nada de esto: sigue diciendo
+# "Credenciales inválidas" sea cual sea el error, o serviría de pista a quien
+# está probando contraseñas ajenas.
+
+PASSWORD_INICIAL = "PASSWORD_INICIAL"              # escribió su DNI, ya no vale
+PASSWORD_MAYUSCULAS = "PASSWORD_MAYUSCULAS"        # Bloq Mayús activado
+PASSWORD_PRIMERA_LETRA = "PASSWORD_PRIMERA_LETRA"  # la primera letra cambiada
+PASSWORD_ESPACIOS = "PASSWORD_ESPACIOS"            # un espacio de más al inicio o final
+PASSWORD_INCORRECTA = "PASSWORD_INCORRECTA"        # ninguna de las anteriores
+
+# bcrypt solo mira los primeros 72 bytes y la versión 5 rechaza el resto.
+_BYTES_BCRYPT = 72
+
+
+def motivo_de_fallo(escrito: str, password_hash: str, dni: str,
+                    ya_cambio_inicial: bool) -> str:
+    """Clasifica una contraseña que NO coincidió.
+
+    Cuesta como mucho tres verificaciones de bcrypt más, y solo en los fallos
+    (que el bloqueo ya limita a 5 por cuenta cada 15 minutos). Se prueban
+    TODAS las variantes que tocan, sin cortar en la primera que acierta: así
+    el tiempo de respuesta depende de la forma de lo escrito y no de si se
+    acercó a la contraseña.
+    """
+    escrito = escrito or ""
+    # La pista más común: la cuenta ya cambió su contraseña inicial y alguien
+    # (la persona, o el navegador que la tenía guardada) vuelve a poner el DNI.
+    if ya_cambio_inicial and dni and escrito.strip() == dni:
+        return PASSWORD_INICIAL
+    if not escrito or len(escrito.encode("utf-8")) > _BYTES_BCRYPT:
+        return PASSWORD_INCORRECTA
+
+    variantes = []
+    sin_espacios = escrito.strip()
+    if sin_espacios and sin_espacios != escrito:
+        variantes.append((PASSWORD_ESPACIOS, sin_espacios))
+    invertida = escrito.swapcase()
+    if invertida != escrito:
+        variantes.append((PASSWORD_MAYUSCULAS, invertida))
+    primera = escrito[0].swapcase() + escrito[1:]
+    if primera != escrito and primera != invertida:
+        variantes.append((PASSWORD_PRIMERA_LETRA, primera))
+
+    acertadas = [motivo for motivo, texto in variantes
+                 if verify_password(texto, password_hash)]
+    return acertadas[0] if acertadas else PASSWORD_INCORRECTA
 
 
 def _desde(minutos: int = VENTANA_MINUTOS) -> datetime:

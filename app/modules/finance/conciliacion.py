@@ -26,7 +26,7 @@ from decimal import Decimal
 from typing import Dict, List, Optional, Tuple
 
 from sqlalchemy import func
-from sqlalchemy.exc import ProgrammingError, OperationalError
+from sqlalchemy.exc import ProgrammingError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
 
 from app.modules.finance import ajustes
@@ -947,6 +947,8 @@ def cuotas_para_crep(db: Session) -> List[CuotaCREP]:
             fecha_vencimiento=p.fecha_vencimiento,
             monto=Decimal(str(p.monto)),
             mora=Decimal(str(p.mora or 0)),
+            id_pago=p.id_pago,
+            concepto=p.concepto,
         ))
 
     for c in (db.query(fin.CuotaExterna)
@@ -1011,10 +1013,6 @@ def obtener_estado_crep_y_cambios(db: Session) -> dict:
             ultimo = None
 
     cuotas_actuales = cuotas_para_crep(db)
-    actuales_map: Dict[Tuple[str, str], CuotaCREP] = {
-        (c.documento, c.fecha_vencimiento.strftime("%Y-%m-%d")): c
-        for c in cuotas_actuales
-    }
 
     if not ultimo or not ultimo.cuotas_json:
         # Si aún no se ha registrado ningún snapshot oficial, tomamos el estado actual como base
@@ -1032,107 +1030,211 @@ def obtener_estado_crep_y_cambios(db: Session) -> dict:
 
     try:
         snapshot_cuotas = json.loads(ultimo.cuotas_json)
-    except Exception:
+        if not isinstance(snapshot_cuotas, list):
+            raise ValueError("no es una lista")
+    except Exception as e:
+        # Sin la foto anterior todo saldría como alta. Se avisa en el log para
+        # que no pase inadvertido.
+        print(f"[CREP][WARN] No se pudo leer el último CREP oficial "
+              f"#{ultimo.id_registro_crep}: {type(e).__name__}: {str(e)[:120]}")
         snapshot_cuotas = []
 
-    snap_map: Dict[Tuple[str, str], dict] = {
-        (c.get("doc", ""), c.get("vencimiento", "")): c
-        for c in snapshot_cuotas
-    }
+    # Agrupadas por la clave con la que el BCP reconoce una cuota (documento +
+    # vencimiento), pero en LISTAS. Antes era un diccionario de una sola cuota
+    # por clave: si un alumno debía dos cosas el mismo día —vacante y
+    # matrícula, o una pensión y un cobro creado a mano en Caja— una tapaba a
+    # la otra, y la cuota nueva no salía como alta (o salía como una
+    # «modificación» de la que ya estaba).
+    actuales: Dict[Tuple[str, str], List[CuotaCREP]] = {}
+    for c in cuotas_actuales:
+        actuales.setdefault((c.documento, c.fecha_vencimiento.strftime("%Y-%m-%d")), []).append(c)
 
-    # Indexar alumnos por DNI para diagnosticar retiros
-    alumnos_db = {
-        _doc(a.dni): a
-        for a in db.query(Alumno).filter(Alumno.dni.isnot(None)).all()
-    }
+    anteriores: Dict[Tuple[str, str], List[dict]] = {}
+    for s in snapshot_cuotas:
+        if isinstance(s, dict):
+            anteriores.setdefault((_doc(s.get("doc")), str(s.get("vencimiento") or "")), []).append(s)
+
+    def _importe(valor) -> Decimal:
+        try:
+            return Decimal(str(valor or 0)).quantize(Decimal("0.01"))
+        except Exception:
+            return Decimal("0.00")
+
+    def _total_snap(s: dict) -> Decimal:
+        return _importe(s.get("monto")) + _importe(s.get("mora"))
+
+    # Emparejar, clave por clave, lo que había con lo que hay:
+    #   1) por id de pago (las fotos nuevas lo guardan);
+    #   2) por importe idéntico;
+    #   3) lo que sobre de los dos lados, en orden: es la misma línea del banco
+    #      con otro importe, o sea una modificación.
+    # Lo que queda solo en la foto es una baja; lo que queda solo hoy, un alta.
+    pares: List[Tuple[Tuple[str, str], dict, CuotaCREP]] = []
+    solo_antes: List[Tuple[Tuple[str, str], dict]] = []
+    solo_ahora: List[Tuple[Tuple[str, str], CuotaCREP]] = []
+    for clave in sorted(set(actuales) | set(anteriores)):
+        ahora = list(actuales.get(clave, []))
+        antes = list(anteriores.get(clave, []))
+        for s in list(antes):
+            idp = s.get("id_pago")
+            c = next((x for x in ahora if idp is not None and x.id_pago == idp), None)
+            if c is not None:
+                pares.append((clave, s, c))
+                antes.remove(s)
+                ahora.remove(c)
+        for s in list(antes):
+            c = next((x for x in ahora if abs(x.monto_minimo - _total_snap(s)) <= TOLERANCIA), None)
+            if c is not None:
+                pares.append((clave, s, c))
+                antes.remove(s)
+                ahora.remove(c)
+        for s, c in zip(list(antes), list(ahora)):
+            pares.append((clave, s, c))
+            antes.remove(s)
+            ahora.remove(c)
+        solo_antes.extend((clave, s) for s in antes)
+        solo_ahora.extend((clave, c) for c in ahora)
 
     bajas = []
     altas = []
     modificaciones = []
 
     # 1. Bajas (estaban en el CREP previo pero ya no están pendientes en la BD)
-    for (doc, venc), snap_c in snap_map.items():
-        if (doc, venc) not in actuales_map:
+    if solo_antes:
+        # Alumnos por documento, para saber si se retiró.
+        docs = {doc for (doc, _), _ in solo_antes}
+        alumnos_db = {}
+        for a in db.query(Alumno).filter(Alumno.dni.isnot(None)).all():
+            if _doc(a.dni) in docs:
+                alumnos_db[_doc(a.dni)] = a
+
+        # Lo que se cobró de verdad por esas mismas claves: una cuota pagada
+        # sale del archivo y eso no es una baja que haya que explicarle al
+        # banco. Se busca por id de alumno y no por `Alumno.dni == doc`: el
+        # documento viene sin ceros delante y un DNI que empieza por 0 nunca
+        # coincidía, así que sus cuotas pagadas salían como «eliminadas».
+        fechas = set()
+        for (_, venc), _ in solo_antes:
+            try:
+                fechas.add(dt.datetime.strptime(venc, "%Y-%m-%d").date())
+            except (TypeError, ValueError):
+                pass
+        cobradas: Dict[Tuple[str, str], List[Decimal]] = {}
+        if fechas:
+            por_id = {a.id_alumno: doc for doc, a in alumnos_db.items()}
+            if por_id:
+                for p in (db.query(fin.Pago)
+                          .filter(fin.Pago.estado == "PAGADO",
+                                  fin.Pago.id_alumno.in_(list(por_id)),
+                                  fin.Pago.fecha_vencimiento.in_(list(fechas))).all()):
+                    cobradas.setdefault(
+                        (por_id[p.id_alumno], p.fecha_vencimiento.strftime("%Y-%m-%d")), []
+                    ).append(_importe(p.monto) + _importe(p.mora))
+            # La deuda anterior a la puesta en marcha viaja con su propio
+            # documento y también la cobra el banco.
+            for c in (db.query(fin.CuotaExterna)
+                      .filter(fin.CuotaExterna.estado == "PAGADO",
+                              fin.CuotaExterna.fecha_vencimiento.in_(list(fechas))).all()):
+                clave_ext = (_doc(c.documento), c.fecha_vencimiento.strftime("%Y-%m-%d"))
+                if clave_ext[0] in docs:
+                    cobradas.setdefault(clave_ext, []).append(_importe(c.monto) + _importe(c.mora))
+
+        for (doc, venc), snap_c in solo_antes:
             al = alumnos_db.get(doc)
             nombre = snap_c.get("nombre") or (f"{al.apellidos} {al.nombres}" if al else doc)
-            monto = float(snap_c.get("monto") or 0)
-            mora = float(snap_c.get("mora") or 0)
+            monto = float(_importe(snap_c.get("monto")))
+            mora = float(_importe(snap_c.get("mora")))
+            concepto = snap_c.get("concepto")
 
             if al and al.estado_ingreso == "RETIRADO":
                 bajas.append({
-                    "documento": doc,
-                    "nombre": nombre,
-                    "vencimiento": venc,
-                    "monto": monto,
-                    "mora": mora,
+                    "documento": doc, "nombre": nombre, "vencimiento": venc,
+                    "monto": monto, "mora": mora, "concepto": concepto,
                     "tipo": "BAJA_RETIRO",
                     "motivo": f"Estudiante retirado ({al.nombres} {al.apellidos}) — Cuota cancelada en el sistema",
                 })
-            else:
-                # Verificar si fue pagada normalmente
-                try:
-                    fecha_venc_dt = dt.datetime.strptime(venc, "%Y-%m-%d").date()
-                except Exception:
-                    fecha_venc_dt = None
+                continue
 
-                pago_pagado = None
-                if fecha_venc_dt:
-                    pago_pagado = (
-                        db.query(fin.Pago)
-                        .join(Alumno, fin.Pago.id_alumno == Alumno.id_alumno)
-                        .filter(
-                            Alumno.dni == doc,
-                            fin.Pago.fecha_vencimiento == fecha_venc_dt,
-                            fin.Pago.estado == "PAGADO",
-                        )
-                        .first()
-                    )
+            # ¿Se cobró? Primero la que cuadra en importe; si ninguna, la mora
+            # pudo cambiar el total, así que vale cualquiera de esa clave.
+            # Cada cobro explica una sola cuota.
+            pagos_clave = cobradas.get((doc, venc), [])
+            if pagos_clave:
+                total = _total_snap(snap_c)
+                igual = next((x for x in pagos_clave if abs(x - total) <= TOLERANCIA), None)
+                pagos_clave.remove(igual if igual is not None else pagos_clave[0])
+                continue
 
-                if not pago_pagado:
-                    bajas.append({
-                        "documento": doc,
-                        "nombre": nombre,
-                        "vencimiento": venc,
-                        "monto": monto,
-                        "mora": mora,
-                        "tipo": "BAJA_ELIMINACION",
-                        "motivo": "Cuota eliminada o anulada en el sistema",
-                    })
+            bajas.append({
+                "documento": doc, "nombre": nombre, "vencimiento": venc,
+                "monto": monto, "mora": mora, "concepto": concepto,
+                "tipo": "BAJA_ELIMINACION",
+                "motivo": "Cuota eliminada o anulada en el sistema",
+            })
 
-    # 2. Altas (están en la BD actual pero no estaban en el CREP previo)
-    for (doc, venc), curr_c in actuales_map.items():
-        if (doc, venc) not in snap_map:
-            altas.append({
+    # 2. Altas (están en la BD actual pero no estaban en el CREP previo).
+    #    Las creadas a mano en Caja y Recaudación se distinguen: son las que
+    #    más preguntas generan al cuadrar con el banco («¿y esta de dónde
+    #    sale?»), así que se dice quién la creó y con qué concepto.
+    creadas_a_mano: Dict[int, dict] = {}
+    ids_alta = [c.id_pago for _, c in solo_ahora if c.id_pago]
+    if ids_alta:
+        try:
+            for a in (db.query(fin.AjusteManualPago)
+                      .filter(fin.AjusteManualPago.tipo == "ALTA",
+                              fin.AjusteManualPago.id_pago.in_(ids_alta))
+                      .order_by(fin.AjusteManualPago.id_ajuste.desc()).all()):
+                creadas_a_mano.setdefault(a.id_pago, {"usuario": a.usuario})
+        except (ProgrammingError, OperationalError) as e:
+            # Sin la tabla de apuntes (script 26 sin ejecutar) las altas salen
+            # igual, solo que sin decir quién las creó.
+            db.rollback()
+            print(f"[CREP][WARN] No se pudo leer quién creó las cuotas nuevas: "
+                  f"{type(e).__name__}: {str(e).splitlines()[0][:120]}")
+
+    for (doc, venc), c in solo_ahora:
+        manual = creadas_a_mano.get(c.id_pago) if c.id_pago else None
+        concepto = c.concepto or ""
+        if manual:
+            quien = f" por {manual['usuario']}" if manual.get("usuario") else ""
+            motivo = f"Creada a mano en Caja y Recaudación{quien}" + (f": «{concepto}»" if concepto else "")
+        else:
+            motivo = (f"Nueva cuota pendiente: «{concepto}»" if concepto
+                      else "Nueva cuota pendiente generada en el sistema")
+        altas.append({
+            "documento": doc,
+            "nombre": c.nombre,
+            "vencimiento": venc,
+            "monto": float(c.monto),
+            "mora": float(c.mora),
+            "concepto": c.concepto,
+            "id_pago": c.id_pago,
+            "origen": "MANUAL" if manual else "SISTEMA",
+            "creado_por": manual.get("usuario") if manual else None,
+            "tipo": "ALTA_MANUAL" if manual else "ALTA_NUEVA",
+            "motivo": motivo,
+        })
+
+    # 3. Modificaciones (cambio de importe o mora)
+    for (doc, venc), snap_c, curr_c in pares:
+        snap_monto = float(_importe(snap_c.get("monto")))
+        snap_mora = float(_importe(snap_c.get("mora")))
+        curr_monto = float(curr_c.monto)
+        curr_mora = float(curr_c.mora)
+        if abs(snap_monto - curr_monto) > 0.009 or abs(snap_mora - curr_mora) > 0.009:
+            modificaciones.append({
                 "documento": doc,
                 "nombre": curr_c.nombre,
                 "vencimiento": venc,
-                "monto": float(curr_c.monto),
-                "mora": float(curr_c.mora),
-                "tipo": "ALTA_NUEVA",
-                "motivo": "Nueva cuota pendiente generada en el sistema",
+                "monto_anterior": snap_monto,
+                "monto_actual": curr_monto,
+                "mora_anterior": snap_mora,
+                "mora_actual": curr_mora,
+                "concepto": curr_c.concepto,
+                "id_pago": curr_c.id_pago,
+                "tipo": "MODIFICACION",
+                "motivo": f"Importe modificado (Anterior S/ {snap_monto + snap_mora:.2f} -> Actual S/ {curr_monto + curr_mora:.2f})",
             })
-
-    # 3. Modificaciones (cambio de importe o mora)
-    for (doc, venc), curr_c in actuales_map.items():
-        if (doc, venc) in snap_map:
-            snap_c = snap_map[(doc, venc)]
-            snap_monto = float(snap_c.get("monto") or 0)
-            curr_monto = float(curr_c.monto)
-            snap_mora = float(snap_c.get("mora") or 0)
-            curr_mora = float(curr_c.mora)
-
-            if abs(snap_monto - curr_monto) > 0.009 or abs(snap_mora - curr_mora) > 0.009:
-                modificaciones.append({
-                    "documento": doc,
-                    "nombre": curr_c.nombre,
-                    "vencimiento": venc,
-                    "monto_anterior": snap_monto,
-                    "monto_actual": curr_monto,
-                    "mora_anterior": snap_mora,
-                    "mora_actual": curr_mora,
-                    "tipo": "MODIFICACION",
-                    "motivo": f"Importe modificado (Anterior S/ {snap_monto + snap_mora:.2f} -> Actual S/ {curr_monto + curr_mora:.2f})",
-                })
 
     total_cambios = len(bajas) + len(altas) + len(modificaciones)
 
@@ -1150,11 +1252,20 @@ def obtener_estado_crep_y_cambios(db: Session) -> dict:
     }
 
 
+class ErrorGuardadoCREP(Exception):
+    """La foto oficial del CREP no se pudo guardar (base caída o saturada)."""
+
+
 def incorporar_cambios_al_crep(db: Session, id_usuario: Optional[int] = None) -> dict:
     """Crea una nueva versión oficial de referencia del CREP con las cuotas actuales.
     
     Deja los cambios pendientes en cero y sincroniza el padrón para la generación del CREP.
     """
+    # Hasta qué apunte de cambios manuales lleva esta foto. Se lee ANTES de
+    # leer las cuotas: un cobro creado en Caja mientras se incorpora no está en
+    # la foto, así que tampoco se puede marcar como enviado al banco.
+    hasta_ajuste = ajustes.ultimo_id()
+
     cuotas = cuotas_para_crep(db)
     if not cuotas:
         raise ErrorFormatoBCP("No hay cuotas pendientes para sincronizar en el CREP")
@@ -1168,6 +1279,10 @@ def incorporar_cambios_al_crep(db: Session, id_usuario: Optional[int] = None) ->
             "emision": c.fecha_emision.strftime("%Y-%m-%d"),
             "monto": float(c.monto),
             "mora": float(c.mora),
+            # Para reconocer cada cuota en la próxima comparación aunque otra
+            # del mismo alumno venza el mismo día.
+            "id_pago": c.id_pago,
+            "concepto": c.concepto,
         }
         for c in cuotas
     ]
@@ -1188,14 +1303,26 @@ def incorporar_cambios_al_crep(db: Session, id_usuario: Optional[int] = None) ->
         db.commit()
     except (ProgrammingError, OperationalError):
         db.rollback()
-        fin.RegistroCREP.__table__.create(bind=db.get_bind(), checkfirst=True)
-        db.add(nuevo)
-        db.commit()
+        # Puede ser la tabla sin crear (primera vez) o la base caída. Se
+        # intenta crearla y guardar otra vez; si vuelve a fallar, se avisa sin
+        # dejar nada a medias: el CREP oficial sigue siendo el anterior.
+        try:
+            fin.RegistroCREP.__table__.create(bind=db.get_bind(), checkfirst=True)
+            db.add(nuevo)
+            db.commit()
+        except SQLAlchemyError as e:
+            db.rollback()
+            print(f"[CREP][ERROR] No se pudo guardar el CREP oficial: "
+                  f"{type(e).__name__}: {str(e).splitlines()[0][:160]}")
+            raise ErrorGuardadoCREP(
+                "No se pudieron incorporar los cambios: la base de datos no respondió. "
+                "No se cambió nada; el CREP oficial sigue siendo el anterior. "
+                "Inténtalo de nuevo en unos minutos.")
     db.refresh(nuevo)
 
     # A partir de aquí el banco ya tiene estos cambios manuales: quedan
     # sellados con el CREP que los llevó y dejan de figurar como pendientes.
-    sellados = ajustes.marcar_incorporados(nuevo.id_registro_crep)
+    sellados = ajustes.marcar_incorporados(nuevo.id_registro_crep, hasta_ajuste)
 
     return {
         "ajustes_manuales_incorporados": sellados,

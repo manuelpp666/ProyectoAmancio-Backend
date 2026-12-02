@@ -251,6 +251,11 @@ class CuotaCREP:
     fecha_vencimiento: dt.date
     monto: Decimal
     mora: Decimal
+    # Solo para el control de cambios del panel (no viajan en el archivo):
+    # qué cuota del sistema es y su concepto. Las de deuda anterior y las
+    # leídas de un CREP no los tienen.
+    id_pago: Optional[int] = None
+    concepto: Optional[str] = None
 
     @property
     def monto_minimo(self) -> Decimal:

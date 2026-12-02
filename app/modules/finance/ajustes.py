@@ -301,18 +301,45 @@ def anotar(*apuntes) -> int:
                 pass
 
 
-def marcar_incorporados(id_registro_crep: int) -> int:
+def ultimo_id() -> Optional[int]:
+    """El id del último apunte, o None si no se puede leer.
+
+    Sirve para sellar solo los apuntes que ya existían cuando se tomó la foto
+    del CREP. Nunca lanza: si falla, se sellan todos, como antes.
+    """
+    sesion = None
+    try:
+        sesion = SessionLocal()
+        return sesion.query(func.max(fin.AjusteManualPago.id_ajuste)).scalar() or 0
+    except Exception as e:
+        print(f"[AJUSTES][WARN] No se pudo leer el último apunte: {_motivo(e)}")
+        return None
+    finally:
+        if sesion is not None:
+            try:
+                sesion.close()
+            except Exception:
+                pass
+
+
+def marcar_incorporados(id_registro_crep: int, hasta_id: Optional[int] = None) -> int:
     """Sella los apuntes pendientes: el banco ya los tiene.
 
     Se llama justo después de crear un CREP oficial. También en su propia
     sesión: que el sello falle no puede deshacer la incorporación, que es lo
     importante.
+
+    `hasta_id`: solo hasta ese apunte. Lo que se anotó después de leer las
+    cuotas para la foto no va en ella y debe seguir pendiente.
     """
     sesion = None
     try:
         sesion = SessionLocal()
-        n = (sesion.query(fin.AjusteManualPago)
-             .filter(fin.AjusteManualPago.id_registro_crep.is_(None))
+        consulta = sesion.query(fin.AjusteManualPago).filter(
+            fin.AjusteManualPago.id_registro_crep.is_(None))
+        if hasta_id is not None:
+            consulta = consulta.filter(fin.AjusteManualPago.id_ajuste <= hasta_id)
+        n = (consulta
              # La hora la pone la base, no Python: la columna `fecha` de la
              # misma tabla se rellena con el CURRENT_TIMESTAMP de MySQL, y si
              # esta se pusiera con el reloj del proceso las dos podrían

@@ -8,7 +8,8 @@ from typing import List,Optional
 from decimal import Decimal
 from sqlalchemy import func, extract, or_, and_
 from app.db.database import get_db
-from app.core.util.permisos import requiere_permiso
+from app.core.util.permisos import requiere_permiso, exigir_permiso
+from sqlalchemy.exc import SQLAlchemyError
 from . import models, schemas
 from . import ajustes
 from app.modules.academic import models as academic_models
@@ -306,18 +307,186 @@ def listar_mis_solicitudes(id_alumno: int, db: Session = Depends(get_db), curren
 # 3. PAGOS
 # ==========================================
 
-@router.post("/pagos/", response_model=schemas.PagoResponse, dependencies=[Depends(requiere_permiso("tramites_finanzas", "recaudacion", "agregar"))])
-def crear_pago(pago: schemas.PagoCreate, db: Session = Depends(get_db), current_user: dict = Depends(require_roles("ADMIN"))):
-    nuevo = models.Pago(**pago.model_dump())
-    db.add(nuevo)
-    db.commit()
-    db.refresh(nuevo)
-    # Una cuota creada a mano entra en el archivo del BCP como una línea más;
-    # queda anotada para poder justificarla cuando se cuadre con el banco.
+# Estados de una cuota que todavía se debe (y viaja al archivo del BCP).
+_VIVOS = ("PENDIENTE", "VENCIDO")
+# Dos importes que difieren en menos de un céntimo son el mismo para el banco.
+_CENTIMO = Decimal("0.01")
+# Máximo de alumnos que devuelve el buscador del formulario de cobro.
+_MAX_RESULTADOS_ALUMNO = 10
+
+
+@router.get("/caja/alumnos", dependencies=[Depends(requiere_permiso("tramites_finanzas", "recaudacion", "agregar"))])
+def buscar_alumnos_para_cobro(
+    q: str = "",
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles("ADMIN")),
+):
+    """Buscador del formulario «Nuevo cobro»: por DNI, nombres o apellidos.
+
+    Va aparte de /alumnos/ porque aquel exige el permiso de Gestión de
+    Estudiantes y devuelve la ficha completa de todo el que coincida; aquí
+    basta con poder cobrar, y solo se devuelve lo necesario para elegir bien
+    al alumno, incluido lo que ya debe, para no crearle otra vez lo mismo.
+    """
+    termino = " ".join((q or "").split())[:80]
+    # Con menos de 2 letras coincidiría medio colegio.
+    if len(termino) < 2:
+        return []
+
+    try:
+        query = db.query(user_models.Alumno).filter(
+            user_models.Alumno.estado_ingreso != "RECHAZADO")
+        query = busqueda_util.filtrar(
+            query, termino,
+            user_models.Alumno.dni, user_models.Alumno.apellidos, user_models.Alumno.nombres)
+        alumnos = (query.order_by(user_models.Alumno.apellidos, user_models.Alumno.nombres)
+                   .limit(_MAX_RESULTADOS_ALUMNO).all())
+
+        deudas = {}
+        if alumnos:
+            ids = [a.id_alumno for a in alumnos]
+            for id_alumno, cuantas, total in (
+                db.query(models.Pago.id_alumno, func.count(models.Pago.id_pago),
+                         func.coalesce(func.sum(models.Pago.monto_total), 0))
+                .filter(models.Pago.id_alumno.in_(ids), models.Pago.estado.in_(_VIVOS))
+                .group_by(models.Pago.id_alumno).all()
+            ):
+                deudas[id_alumno] = (int(cuantas), float(total or 0))
+    except Exception as e:
+        print(f"[CAJA][ERROR] Buscando alumnos para cobro: {type(e).__name__}: {str(e).splitlines()[0][:160]}")
+        raise HTTPException(status_code=503, detail="No se pudo buscar al alumno. Inténtalo de nuevo en unos segundos.")
+
+    return [{
+        "id_alumno": a.id_alumno,
+        "dni": a.dni,
+        "nombre": f"{a.apellidos}, {a.nombres}".strip(", "),
+        "estado_ingreso": a.estado_ingreso,
+        "cuotas_pendientes": deudas.get(a.id_alumno, (0, 0.0))[0],
+        "monto_pendiente": deudas.get(a.id_alumno, (0, 0.0))[1],
+    } for a in alumnos]
+
+
+@router.post("/pagos/", response_model=schemas.PagoResponse, status_code=201,
+             dependencies=[Depends(requiere_permiso("tramites_finanzas", "recaudacion", "agregar"))])
+def crear_pago(datos: schemas.PagoManualCreate, db: Session = Depends(get_db),
+               current_user: dict = Depends(require_roles("ADMIN"))):
+    """Crea un cobro a mano: una deuda nueva o un pago ya recibido en caja.
+
+    Todo se guarda en un solo commit: si algo falla, no queda ni la cuota a
+    medias ni las pensiones de una matrícula generadas sin su pago.
+    """
+    # Crearlo ya cobrado es, en la práctica, crear + «Confirmar pago», que pide
+    # el permiso de editar. Sin esto, quien solo puede crear deudas podría dar
+    # por pagado lo que quisiera.
+    if datos.ya_pagado:
+        try:
+            exigir_permiso(db, current_user, "tramites_finanzas", "recaudacion", "editar")
+        except HTTPException as e:
+            if e.status_code != 403:
+                raise
+            # El aviso genérico («no puedes cobrar y editar…») no explica por
+            # qué falla algo que se llama «agregar»: se dice qué casilla falta
+            # y qué sí puede hacer con la que tiene.
+            raise HTTPException(
+                status_code=403,
+                detail="Para registrar un pago ya recibido en caja necesitas también el permiso "
+                       "«Caja y Recaudación → Cobrar y editar». Sí puedes crear la deuda para que la paguen en el banco.")
+
+    alumno = db.query(user_models.Alumno).filter(
+        user_models.Alumno.id_alumno == datos.id_alumno).first()
+    if not alumno:
+        raise HTTPException(status_code=404, detail="Ese alumno ya no existe. Vuelve a buscarlo.")
+    if alumno.estado_ingreso == "RECHAZADO":
+        raise HTTPException(status_code=409, detail="La solicitud de ese alumno fue rechazada: no se le pueden registrar cobros.")
+    if not datos.ya_pagado:
+        if alumno.estado_ingreso == "RETIRADO":
+            raise HTTPException(
+                status_code=409,
+                detail="El alumno está retirado: no se le pueden crear deudas nuevas. "
+                       "Si te pagó algo, regístralo marcando «Ya lo pagó en caja».")
+        # Mismo criterio que el CREP: sin documento la cuota no sale en el archivo.
+        if not str(alumno.dni or "").strip().lstrip("0"):
+            raise HTTPException(
+                status_code=409,
+                detail="El alumno no tiene DNI registrado, así que el banco no podría cobrarle esta deuda. "
+                       "Corrige su ficha o registra el pago como «Ya lo pagó en caja».")
+
+    tipo = None
+    if datos.id_tipo_pago:
+        tipo = db.query(models.TipoPago).filter(
+            models.TipoPago.id_tipo_pago == datos.id_tipo_pago).first()
+        if not tipo:
+            raise HTTPException(status_code=404, detail="El tipo de pago elegido ya no existe. Recarga la página y elige otro.")
+
+    monto = Decimal(datos.monto).quantize(_CENTIMO)
+    mora = Decimal(datos.mora or 0).quantize(_CENTIMO)
+    total = monto + mora
+    vencimiento = datos.fecha_vencimiento or date.today()
+
+    # Duplicados. Lo más común es el doble clic o que alguien registre lo que
+    # otra persona ya había creado; y en el banco una cuota repetida le
+    # aparece dos veces al apoderado.
+    vivas = db.query(models.Pago).filter(
+        models.Pago.id_alumno == alumno.id_alumno,
+        models.Pago.estado.in_(_VIVOS)).all()
+    for v in vivas:
+        if " ".join((v.concepto or "").split()).upper() == datos.concepto:
+            venc = f", vence el {v.fecha_vencimiento:%d/%m/%Y}" if v.fecha_vencimiento else ""
+            raise HTTPException(
+                status_code=409,
+                detail=f"El alumno ya tiene «{v.concepto}» pendiente (S/ {Decimal(str(v.monto_total or 0)):.2f}{venc}). "
+                       f"Si te lo pagó, usa «Confirmar pago» en esa fila; si es otro cobro, cambia el concepto.")
+        # El banco identifica cada cuota por DNI + vencimiento. Con el mismo
+        # vencimiento las distingue por el importe; si también coincide, el
+        # cobro llegaría como ambiguo y habría que resolverlo a mano.
+        if (not datos.ya_pagado and v.fecha_vencimiento == vencimiento
+                and abs(Decimal(str(v.monto_total or 0)) - total) < _CENTIMO):
+            raise HTTPException(
+                status_code=409,
+                detail=f"El alumno ya tiene «{v.concepto}» por el mismo importe y con el mismo vencimiento "
+                       f"({vencimiento:%d/%m/%Y}). El banco no podría distinguirlas: elige otro día de vencimiento.")
+
+    pago = models.Pago(
+        id_usuario=current_user.get("id"),   # quién lo registró, sacado de la sesión
+        id_alumno=alumno.id_alumno,
+        id_tipo_pago=tipo.id_tipo_pago if tipo else None,
+        concepto=datos.concepto,
+        monto=monto,
+        mora=mora,
+        monto_total=total,
+        estado="PENDIENTE",
+        fecha_vencimiento=vencimiento,
+    )
+    try:
+        db.add(pago)
+        db.flush()
+        if datos.ya_pagado:
+            fecha_pago = None
+            if datos.fecha_pago and datos.fecha_pago != date.today():
+                # Pagado otro día: se guarda a mediodía para que ningún cambio
+                # de zona horaria lo mueva al día anterior.
+                fecha_pago = datetime.combine(datos.fecha_pago, datetime.min.time()).replace(hour=12)
+            _cobrar_en_caja(db, pago, fecha_pago)
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except SQLAlchemyError as e:
+        db.rollback()
+        print(f"[CAJA][ERROR] Creando cobro manual: {type(e).__name__}: {str(e).splitlines()[0][:160]}")
+        raise HTTPException(
+            status_code=503,
+            detail="No se pudo guardar el cobro y no se registró nada. Inténtalo de nuevo en unos minutos.")
+
+    db.refresh(pago)
+    # Una deuda creada a mano entra en el archivo del BCP como una línea más;
+    # queda anotada para poder justificarla cuando se cuadre con el banco. Si
+    # nació pagada, el apunte dice que no altera el archivo.
     ajustes.anotar(ajustes.apunte(
-        "ALTA", {}, ajustes.instantanea(nuevo), usuario=current_user,
-        detalle="Cuota registrada desde el panel"))
-    return nuevo
+        "ALTA", {}, ajustes.instantanea(pago), usuario=current_user,
+        detalle=("Registrado en caja como ya pagado (MANUAL-CAJA)" if datos.ya_pagado
+                 else "Deuda creada a mano desde el panel")))
+    return pago
 
 @router.get("/bcp/consulta/{dni}", response_model=List[schemas.PagoResponse])
 def consulta_deuda_bcp(dni: str, db: Session = Depends(get_db), _svc: bool = Depends(require_service_key("BCP_API_KEY"))):
@@ -616,13 +785,45 @@ def confirmar_pago_manual(id_pago: int, db: Session = Depends(get_db), current_u
 
     if pago.estado == "PAGADO":
         raise HTTPException(status_code=400, detail="Este pago ya fue procesado")
+    if pago.estado == "ANULADO":
+        raise HTTPException(status_code=400, detail="Este pago está anulado: no se puede cobrar")
 
     # Cómo estaba la cuota antes de cobrarla. Se copia ahora porque después del
     # commit SQLAlchemy vuelve a leerla de la base y ya traería los datos nuevos.
     antes_manual = ajustes.instantanea(pago)
 
+    try:
+        mensaje = _cobrar_en_caja(db, pago)
+        db.commit()
+    except SQLAlchemyError as e:
+        db.rollback()
+        print(f"[CAJA][ERROR] Confirmando pago {id_pago}: {type(e).__name__}: {str(e).splitlines()[0][:160]}")
+        raise HTTPException(
+            status_code=503,
+            detail="No se pudo confirmar el pago; la cuota sigue pendiente. Inténtalo de nuevo en unos minutos.")
+
+    # Cobrado en caja: la cuota deja de viajar al BCP y el archivo de mañana ya
+    # no la lleva. Es el cambio manual que más descuadres explica al conciliar.
+    ajustes.anotar(ajustes.apunte(
+        "PAGO_MANUAL", antes_manual,
+        {**antes_manual, "estado": "PAGADO"}, usuario=current_user,
+        detalle="Cobrado en caja (MANUAL-CAJA)"))
+
+    return {"message": mensaje}
+
+
+def _cobrar_en_caja(db: Session, pago: "models.Pago", fecha_pago: Optional[datetime] = None) -> str:
+    """Marca una cuota como cobrada en caja y lanza lo que eso arrastra.
+
+    NO hace commit: lo hace quien la llama, para que la cuota y todo lo que
+    genera (pensiones y módulos de una matrícula, la admisión a verano) se
+    guarden juntos o no se guarde nada. La usan «Confirmar pago» y el alta de
+    un cobro que ya llega pagado, así las dos vías hacen exactamente lo mismo.
+
+    Devuelve el mensaje para la pantalla.
+    """
     pago.estado = "PAGADO"
-    pago.fecha_pago = datetime.now()
+    pago.fecha_pago = fecha_pago or datetime.now()
     pago.codigo_operacion_bcp = "MANUAL-CAJA"
 
     if pago.id_solicitud_tramite:
@@ -640,8 +841,7 @@ def confirmar_pago_manual(id_pago: int, db: Session = Depends(get_db), current_u
         ).first()
 
         if not anio_escolar:
-            db.commit()
-            return {"message": "Pago confirmado. No hay año escolar activo para generar pensiones."}
+            return "Pago confirmado. No hay año escolar activo para generar pensiones."
 
         # --- PENSIONES: un pago por cada mes del año escolar ---
         plantillas_pension = db.query(models.TipoPago).filter(
@@ -723,16 +923,9 @@ def confirmar_pago_manual(id_pago: int, db: Session = Depends(get_db), current_u
     except Exception as e:
         print(f"Error procesando pago de verano {pago.id_pago}: {e}")
 
-    db.commit()
-
-    # Cobrado en caja: la cuota deja de viajar al BCP y el archivo de mañana ya
-    # no la lleva. Es el cambio manual que más descuadres explica al conciliar.
-    ajustes.anotar(ajustes.apunte(
-        "PAGO_MANUAL", antes_manual,
-        {**antes_manual, "estado": "PAGADO"}, usuario=current_user,
-        detalle="Cobrado en caja (MANUAL-CAJA)"))
-
-    return {"message": "Pago confirmado y pagos del año generados."}
+    if tipo_pago and tipo_pago.categoria == 'MATRICULA':
+        return "Pago confirmado y pagos del año generados."
+    return "Pago confirmado."
 
 @router.put("/pagos/{id_pago}", response_model=schemas.PagoResponse, dependencies=[Depends(requiere_permiso("tramites_finanzas", "recaudacion", "editar"))])
 def editar_pago(id_pago: int, pago_data: schemas.PagoUpdate, db: Session = Depends(get_db), current_user: dict = Depends(require_roles("ADMIN"))):

@@ -403,6 +403,8 @@ def incorporar_cambios(db: Session = Depends(get_db),
         return res
     except ErrorFormatoBCP as e:
         raise HTTPException(400, str(e))
+    except con.ErrorGuardadoCREP as e:
+        raise HTTPException(503, str(e))
     except (ProgrammingError, OperationalError):
         db.rollback()
         raise _sin_tablas(Exception())

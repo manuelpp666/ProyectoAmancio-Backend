@@ -5,6 +5,7 @@ from . import models, schemas
 from app.core.util.jwt import create_access_token
 from app.core.util.password import get_password_hash
 from app.core.util.password import verify_password
+from app.core.util.usuarios import extraer_dni
 from app.core.util.security import require_roles, get_current_user
 from app.modules.personal.models import Administrador
 from app.modules.pagina_principal.models import PaginaConfiguracion
@@ -85,8 +86,16 @@ def login(credentials: schemas.UsuarioLogin, response: Response,
 
     # 3. Validar contraseña usando tu función de bcrypt
     if not verify_password(credentials.password, user.password_hash):
+        # Se anota QUÉ tipo de error fue (su DNI de antes, Bloq Mayús...),
+        # nunca lo escrito. La respuesta es la misma para todos los casos.
+        try:
+            motivo = seguridad.motivo_de_fallo(
+                credentials.password, user.password_hash,
+                extraer_dni(user.username), not bool(user.debe_cambiar_password))
+        except Exception:  # noqa: BLE001 - el diagnóstico nunca tumba el login
+            motivo = "PASSWORD_INCORRECTA"
         seguridad.anotar(db, request, credentials.username, False,
-                         "PASSWORD_INCORRECTA", user.id_usuario, user.rol)
+                         motivo, user.id_usuario, user.rol)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, 
             detail="Credenciales inválidas"

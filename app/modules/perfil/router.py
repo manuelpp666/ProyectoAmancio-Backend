@@ -1,8 +1,10 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from app.db.database import get_db
 from app.core.util.password import get_password_hash, verify_password
 from app.core.util.usuarios import extraer_dni
+from app.modules.seguridad import service as seguridad
 from app.modules.users.models import Usuario
 from app.modules.users.docente.models import Docente
 from app.modules.personal.models import Administrador 
@@ -267,7 +269,8 @@ def agregar_familiar_alumno(
 
 
 @router.post("/auth/change-password")
-async def change_password(data: ChangePasswordSchema, db: Session = Depends(get_db), current_user: dict = Depends(get_current_user)):
+def change_password(data: ChangePasswordSchema, request: Request,
+                    db: Session = Depends(get_db), current_user: dict = Depends(get_current_user)):
     user = db.query(Usuario).filter(Usuario.username == data.username).first()
     if not user:
         raise HTTPException(status_code=404, detail="Usuario no encontrado")
@@ -284,9 +287,25 @@ async def change_password(data: ChangePasswordSchema, db: Session = Depends(get_
             detail="La nueva contraseña no puede ser tu DNI. Elige una distinta."
         )
 
+    primer_cambio = bool(user.debe_cambiar_password)
     user.password_hash = get_password_hash(data.new_password)
     user.debe_cambiar_password = False
-    db.commit()
+    try:
+        db.commit()
+    except SQLAlchemyError as e:
+        # Se deshace entero: la contraseña sigue siendo la de antes, y así se
+        # le dice, para que no salga a probar una que no se guardó.
+        db.rollback()
+        print(f"[PERFIL][ERROR] cambiar contraseña de {user.username}: {type(e).__name__}")
+        raise HTTPException(
+            status_code=503,
+            detail="No pudimos guardar tu nueva contraseña. Tu contraseña sigue siendo "
+                   "la de antes; inténtalo de nuevo en unos minutos.")
+    # Queda en Panel -> Seguridad -> Registro de accesos. Sin esto, un fallo
+    # de contraseña minutos después no se podía relacionar con el cambio.
+    seguridad.anotar(db, request, user.username, True,
+                     "PASSWORD_INICIAL_CAMBIADA" if primer_cambio else "PASSWORD_CAMBIADA",
+                     user.id_usuario, str(getattr(user.rol, "value", user.rol)))
     return {"message": "Contraseña actualizada con éxito"}
 
 
