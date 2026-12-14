@@ -7,6 +7,7 @@ from app.db.database import get_db
 from app.core.util.permisos import requiere_permiso
 from app.core.util.security import get_current_user
 from app.core.util.email import enviar_correos
+from app.core.util import notificaciones as notif
 
 from . import models, schemas, service
 from app.modules.academic import models as ac_models
@@ -310,7 +311,8 @@ def inscribir_interno(datos: schemas.InscripcionVeranoInterno, background_tasks:
         db.commit()
 
         # Correo de confirmación a los apoderados
-        correos = service._correos_apoderados(db, alumno.id_alumno)
+        correos = (service._correos_apoderados(db, alumno.id_alumno)
+                   if notif.activa("APODERADO.inscripcion_verano") else [])
         if correos:
             from app.core.util.email import enviar_correos, plantilla_institucional
             cuerpo = (
@@ -413,7 +415,8 @@ def evaluar_cierre(id_anio: str, background: BackgroundTasks, db: Session = Depe
     if current_user.get("rol") != "ADMIN":
         raise HTTPException(status_code=403, detail="No tienes permisos para esta acción")
 
-    resultado = service.evaluar_cierre_anio(db, id_anio)
+    resultado = service.evaluar_cierre_anio(
+        db, id_anio, con_correos=notif.activa("APODERADO.fin_anio"))
     if resultado.get("error"):
         raise HTTPException(status_code=404, detail=resultado["error"])
     correos = resultado.get("correos", [])

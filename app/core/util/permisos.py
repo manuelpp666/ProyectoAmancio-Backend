@@ -96,6 +96,8 @@ CATALOGO = {
     "chatbot": _pestana("agregar", "eliminar"),
     "mensajeria": True,
     "seguridad": _pestana("editar"),
+    # Encender o apagar los avisos que manda el sistema (core/util/notificaciones.py).
+    "notificaciones": _pestana("editar"),
 }
 
 # Nombres para los mensajes de error: lo que el administrador ve en pantalla.
@@ -133,6 +135,7 @@ ETIQUETAS = {
     "chatbot": "Gestionar Chatbot",
     "mensajeria": "Mensajería",
     "seguridad": "Seguridad",
+    "notificaciones": "Notificaciones",
 }
 
 VERBOS = {"agregar": "agregar", "editar": "editar", "eliminar": "eliminar", "ver": "entrar"}
@@ -145,6 +148,9 @@ VERBOS_POR_PESTANA = {
         "agregar": "agregar pagos",
         "editar": "cobrar y editar pagos",
         "eliminar": "eliminar pagos",
+    },
+    "notificaciones": {
+        "editar": "activar o desactivar notificaciones",
     },
 }
 

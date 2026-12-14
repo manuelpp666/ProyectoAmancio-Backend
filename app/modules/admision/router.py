@@ -3,6 +3,7 @@ from sqlalchemy.orm import Session
 from app.db.database import get_db
 from app.core.util.security import get_current_user
 from app.core.util.email import enviar_correo, plantilla_institucional
+from app.core.util import notificaciones as notif
 from app.modules.users.alumno.models import Alumno
 from app.modules.users.familiar.models import Familiar
 from app.modules.users.relacion_familiar.models import RelacionFamiliar # El que creamos antes
@@ -31,6 +32,10 @@ def resolver_familiar(db: Session, datos_fam: dict, direccion_alumno: str) -> Fa
 def enviar_confirmacion_postulacion(email: str, nombre_alumno: str, es_verano: bool = False):
     """Envía (en background) el correo de confirmación de postulación al apoderado."""
     if not email:
+        return
+    # Se comprueba aquí (ya en segundo plano) y no al encolar: así la regla
+    # vale igual para la postulación de admisión y la de verano externo.
+    if not notif.activa("APODERADO.postulacion"):
         return
     tipo = "al año académico de verano" if es_verano else "de admisión"
     cuerpo = (

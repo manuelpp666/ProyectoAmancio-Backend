@@ -209,7 +209,8 @@ def _html_correo_desaprobados(alumno, cursos_nombres, resultado, nota_minima):
     """
 
 
-def evaluar_cierre_anio(db: Session, id_anio: str) -> dict:
+def evaluar_cierre_anio(db: Session, id_anio: str, con_correos: bool = True,
+                        commit: bool = True) -> dict:
     """
     Evalúa el cierre de un año escolar.
     - Si el año es REGULAR: calcula desaprobados por alumno, clasifica el resultado,
@@ -217,6 +218,14 @@ def evaluar_cierre_anio(db: Session, id_anio: str) -> dict:
     - Si el año es VERANO: marca como recuperados los cursos que el alumno aprobó
       en verano (nivelación).
     Devuelve un resumen y la lista de correos a enviar (para BackgroundTask).
+
+    Con `con_correos=False` (aviso apagado en Panel → Notificaciones) no se
+    prepara ningún correo NI se marca `correo_enviado`: si luego se vuelve a
+    encender y se repite la evaluación, los apoderados sí reciben el suyo.
+
+    Con `commit=False` deja los cambios sin confirmar: el cierre automático
+    (academic/cierre.py) los guarda junto con su registro en una sola
+    transacción, para poder deshacerlos si el año se aplaza.
     """
     anio = db.query(ac_models.AnioEscolar).filter(
         ac_models.AnioEscolar.id_anio_escolar == id_anio
@@ -227,12 +236,13 @@ def evaluar_cierre_anio(db: Session, id_anio: str) -> dict:
     nota_minima = get_nota_minima(db)
 
     if (anio.tipo or "REGULAR").upper() == "VERANO":
-        return _evaluar_cierre_verano(db, anio, nota_minima)
+        return _evaluar_cierre_verano(db, anio, nota_minima, commit)
 
-    return _evaluar_cierre_regular(db, anio, nota_minima)
+    return _evaluar_cierre_regular(db, anio, nota_minima, con_correos, commit)
 
 
-def _evaluar_cierre_regular(db: Session, anio, nota_minima: Decimal) -> dict:
+def _evaluar_cierre_regular(db: Session, anio, nota_minima: Decimal, con_correos: bool = True,
+                            commit: bool = True) -> dict:
     matriculas = db.query(en_models.Matricula).options(
         joinedload(en_models.Matricula.grado).joinedload(ac_models.Grado.nivel),
         joinedload(en_models.Matricula.alumno),
@@ -339,7 +349,7 @@ def _evaluar_cierre_regular(db: Session, anio, nota_minima: Decimal) -> dict:
             resumen["repiten"] += 1
 
         # Preparar correo si hay desaprobados
-        if total_anio >= 1 and not eval_row.correo_enviado:
+        if con_correos and total_anio >= 1 and not eval_row.correo_enviado:
             nombres_cursos = []
             for rn in desaprobados:
                 curso = db.query(ac_models.Curso).filter(
@@ -354,12 +364,15 @@ def _evaluar_cierre_regular(db: Session, anio, nota_minima: Decimal) -> dict:
                 })
             eval_row.correo_enviado = True
 
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     resumen["correos_encolados"] = len(correos)
     return {"resumen": resumen, "correos": correos}
 
 
-def _evaluar_cierre_verano(db: Session, anio, nota_minima: Decimal) -> dict:
+def _evaluar_cierre_verano(db: Session, anio, nota_minima: Decimal, commit: bool = True) -> dict:
     """Al cerrar el verano, marca como recuperados los cursos aprobados en verano."""
     from . import models as vr_models
     recuperados = 0
@@ -389,7 +402,10 @@ def _evaluar_cierre_verano(db: Session, anio, nota_minima: Decimal) -> dict:
             cd.id_anio_recuperado = anio.id_anio_escolar
             recuperados += 1
 
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     return {"resumen": {"cursos_recuperados": recuperados}, "correos": []}
 
 

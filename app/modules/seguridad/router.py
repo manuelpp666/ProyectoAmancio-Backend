@@ -30,6 +30,7 @@ from app.db.database import SessionLocal, get_db
 from app.core.util.permisos import requiere_permiso
 from app.core.util.security import require_roles
 from app.core.util import email as correo
+from app.core.util import notificaciones as notif
 
 from . import service as seguridad
 from .models import IntentoAcceso, SolicitudAcceso
@@ -220,6 +221,9 @@ def _avisar_a_los_administradores(id_solicitud: int) -> None:
     panel igualmente. El correo solo sirve para que alguien la vea antes.
     """
     if not correo.smtp_configurado():
+        return
+    # Apagado en Panel → Notificaciones: la solicitud sigue saliendo en el panel.
+    if not notif.activa("ADMIN.solicitud_acceso"):
         return
     sesion = None
     try:

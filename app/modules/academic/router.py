@@ -1,6 +1,7 @@
+import logging
 from fastapi import APIRouter, Depends, HTTPException, status, Query, Body, BackgroundTasks
 from sqlalchemy.orm import Session, joinedload
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from app.db.database import get_db
 from app.core.util.permisos import requiere_permiso
 from . import models, schemas, consultas
@@ -13,12 +14,17 @@ from app.modules.users.models import Usuario, RolEnum     # <--- Importar Usuari
 from app.modules.users.docente.models import Docente      # <--- Importar Docente
 
 router = APIRouter(prefix="/academic", tags=["Académico"])
+logger = logging.getLogger("academic")
 
 # --- NUEVO: Esquema local para editar el año ---
 class EditarAnioRequest(BaseModel):
     fecha_inicio: date
     fecha_fin: date
     tipo: str
+    # Si el año ya se cerró y las fechas nuevas lo vuelven a abrir, hay que
+    # confirmar que se deshaga el cierre. Sin esto el servidor responde 409
+    # con el resumen de lo que se va a deshacer.
+    revertir_cierre: bool = False
 
 # --- AÑO ESCOLAR ---
 def _encolar_correos(correos: list, background: Optional[BackgroundTasks] = None):
@@ -38,27 +44,24 @@ def _encolar_correos(correos: list, background: Optional[BackgroundTasks] = None
 
 
 def _procesar_cierre_automatico(db: Session, anio_id: str, background: Optional[BackgroundTasks] = None):
-    """Cierre automático de un año que acaba de terminar (por fecha):
-    inhabilita a los docentes del año y ejecuta la evaluación de fin de año
-    (desaprobados / nivelación / repitencia) enviando los correos a los padres."""
-    # 1. Inhabilitar docentes del año
-    docentes_ids = [d[0] for d in db.query(CargaAcademica.id_docente).filter(
-        CargaAcademica.id_anio_escolar == anio_id
-    ).distinct().all()]
-    if docentes_ids:
-        subquery_usuarios = db.query(Docente.id_usuario).filter(Docente.id_docente.in_(docentes_ids))
-        db.query(Usuario).filter(
-            Usuario.id_usuario.in_(subquery_usuarios),
-            Usuario.rol == RolEnum.DOCENTE
-        ).update({Usuario.activo: False}, synchronize_session=False)
-        db.commit()
+    """Cierre automático de un año que acaba de terminar (por fecha).
 
-    # 2. Evaluación de fin de año + correos a los padres
-    from app.modules.verano import service as verano_service
-    resultado = verano_service.evaluar_cierre_anio(db, anio_id)
-    correos = resultado.get("correos", [])
-    if correos:
-        _encolar_correos(correos, background)
+    Inhabilita a los docentes del año y ejecuta la evaluación de fin de año,
+    todo en una transacción y anotado en `cierre_anio` (ver cierre.py), para
+    poder deshacerlo si la fecha estaba mal y el año se aplaza. Los correos a
+    los padres solo salen si todo se guardó.
+    """
+    from app.core.util import notificaciones as notif
+    from . import cierre
+
+    try:
+        hecho = cierre.procesar_cierre(db, anio_id, con_correos=notif.activa("APODERADO.fin_anio"))
+    except Exception:
+        db.rollback()
+        logger.exception("No se pudo cerrar el año %s: no se cambió nada (ni docentes ni evaluación).", anio_id)
+        return
+    if hecho["correos"]:
+        _encolar_correos(hecho["correos"], background)
 
 
 def actualizar_estado_anios(db: Session, background: Optional[BackgroundTasks] = None):
@@ -250,14 +253,50 @@ def editar_anio(anio_id: str, datos: EditarAnioRequest, background_tasks: Backgr
     if datos.fecha_fin <= datos.fecha_inicio:
         raise HTTPException(status_code=400, detail="La fecha de fin debe ser posterior a la fecha de inicio.")
 
+    # ¿Las fechas nuevas vuelven a abrir un año que ya se cerró? Se mira ANTES
+    # de cambiar nada: si la tabla del registro aún no existe, la consulta
+    # hace rollback y no debe llevarse por delante las fechas nuevas.
+    from . import cierre
+    hoy = date.today()
+    reabre = datos.fecha_inicio <= hoy <= datos.fecha_fin
+    registro = cierre.cierre_vigente(db, anio_id, bloquear=True) if reabre else None
+    if registro is not None and not datos.revertir_cierre:
+        try:
+            info = cierre.resumen(db, registro)
+        except ValueError as e:
+            db.rollback()
+            raise HTTPException(status_code=409, detail=str(e))
+        db.rollback()
+        raise HTTPException(status_code=409, detail={
+            "codigo": "CIERRE_POR_REVERTIR",
+            "mensaje": "Este año ya se cerró. Al aplazarlo se deshace lo que hizo el cierre.",
+            "resumen": info,
+        })
+
+    db_anio = db.query(models.AnioEscolar).filter(models.AnioEscolar.id_anio_escolar == anio_id).first()
     db_anio.fecha_inicio = datos.fecha_inicio
     db_anio.fecha_fin = datos.fecha_fin
     db_anio.tipo = datos.tipo
-    
-    hoy = date.today()
-    db_anio.activo = datos.fecha_inicio <= hoy <= datos.fecha_fin
+    # `activo` NO se toca aquí: lo pone actualizar_estado_anios, que es quien
+    # sabe ejecutar el cierre si las fechas nuevas dejan el año en el pasado.
+    # Antes se ponía directamente y acortar un año en curso lo apagaba sin
+    # cerrarlo (sin evaluación ni registro).
 
-    db.commit()
+    revertido = None
+    try:
+        if registro is not None:
+            revertido = cierre.revertir(db, registro, current_user.get("id"))
+        db.commit()
+    except ValueError as e:  # registro dañado
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(e))
+    except SQLAlchemyError:
+        db.rollback()
+        logger.exception("No se pudo editar el año %s", anio_id)
+        raise HTTPException(status_code=503, detail=(
+            "No se pudo guardar en la base de datos. No se cambió nada (ni las fechas ni el cierre); "
+            "inténtalo de nuevo en un momento."))
+
     consultas.olvidar_anio_activo()
     actualizar_estado_anios(db, background_tasks)
 
@@ -278,7 +317,7 @@ def editar_anio(anio_id: str, datos: EditarAnioRequest, background_tasks: Backgr
         eliminadas = FinanceService.limpiar_pensiones_fuera_de_rango(db, ids_alumnos=ids_alumnos)
 
     return {"message": "Año académico actualizado correctamente", "pensiones_fuera_de_rango_eliminadas": eliminadas,
-            "conducta": conducta}
+            "conducta": conducta, "cierre_revertido": revertido}
 
 @router.patch("/anios/{anio_id}/inscripciones", dependencies=[Depends(requiere_permiso("academico", "estructura", "editar"))])
 def configurar_inscripciones(anio_id: str, fechas: schemas.InscripcionUpdate, db: Session = Depends(get_db),

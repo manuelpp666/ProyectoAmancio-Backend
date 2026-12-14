@@ -20,6 +20,7 @@ from app.modules.horario import models as models_hr
 from app.modules.users.relacion_familiar import models as models_rel
 from app.core.util.security import get_current_user, ensure_owner_or_roles
 from .service import enviar_notificaciones_asistencia, ESTADOS_NOTIFICABLES
+from app.core.util import notificaciones as notif
 from . import models, schemas
 from . import notas_automaticas
 
@@ -142,8 +143,12 @@ def registrar_asistencia_lote(
         # Solo notificamos los estados relevantes (tardanza/falta/justificado).
         # Filtramos ANTES de consultar apoderados: en un aula de 30 alumnos se
         # pasa de 30 correos diarios a 2 o 3, y la consulta a la BD se reduce igual.
+        # Y solo los que el colegio no apagó en Panel → Notificaciones.
+        cfg_notif = notif.configuracion()
         registros_notificables = [
-            r for r in payload.registros if r.estado in ESTADOS_NOTIFICABLES
+            r for r in payload.registros
+            if r.estado in ESTADOS_NOTIFICABLES
+            and notif.activa(f"APODERADO.asistencia_{r.estado}", cfg_notif)
         ]
 
         if registros_notificables:
@@ -1260,10 +1265,14 @@ def obtener_notificaciones(id_usuario: int, db: Session = Depends(get_db), curre
     
     notificaciones = []
     hoy = datetime.now()
+    rol = current_user.get("rol")
+    # Lo que el colegio apagó en Panel → Notificaciones. Se lee una vez por
+    # petición; el contador de abajo aplica exactamente los mismos filtros.
+    cfg = notif.configuracion()
 
     # --- A. DOCENTE ---
     docente = db.query(models_doc.Docente).filter(models_doc.Docente.id_usuario == id_usuario).first()
-    if docente:
+    if docente and notif.activa("DOCENTE.entrega", cfg):
         entregas = db.query(models_vr.EntregaTarea).join(models_vr.Tarea).join(models_mn.CargaAcademica)\
             .options(joinedload(models_vr.EntregaTarea.alumno), joinedload(models_vr.EntregaTarea.tarea))\
             .filter(
@@ -1280,7 +1289,7 @@ def obtener_notificaciones(id_usuario: int, db: Session = Depends(get_db), curre
 
     # --- B. ALUMNO ---
     alumno = db.query(models_al.Alumno).filter(models_al.Alumno.id_usuario == id_usuario).first()
-    if alumno:
+    if alumno and notif.activa("ALUMNO.nota", cfg):
         calificaciones = db.query(models_vr.EntregaTarea)\
             .options(joinedload(models_vr.EntregaTarea.tarea))\
             .filter(models_vr.EntregaTarea.id_alumno == alumno.id_alumno, models_vr.EntregaTarea.calificacion != None)\
@@ -1292,7 +1301,8 @@ def obtener_notificaciones(id_usuario: int, db: Session = Depends(get_db), curre
                 "mensaje": f"Nota recibida en {c.tarea.titulo}: {c.calificacion}",
                 "fecha": c.fecha_envio.isoformat()
             })
-            
+
+    if alumno and notif.activa("ALUMNO.pago", cfg):
         deudas = db.query(models_fi.Pago).join(models_en.Matricula)\
             .filter(
                 models_fi.Pago.id_alumno == alumno.id_alumno,
@@ -1307,7 +1317,8 @@ def obtener_notificaciones(id_usuario: int, db: Session = Depends(get_db), curre
                 "fecha": d.fecha_vencimiento.isoformat() if d.fecha_vencimiento else None
             })
 
-        # --- Situación académica (nivelación / repitencia) ---
+    # --- Situación académica (nivelación / repitencia) ---
+    if alumno and notif.activa("ALUMNO.academico", cfg):
         from app.modules.verano import models as models_verano
         evals = db.query(models_verano.EvaluacionFinal).filter(
             models_verano.EvaluacionFinal.id_alumno == alumno.id_alumno,
@@ -1327,9 +1338,10 @@ def obtener_notificaciones(id_usuario: int, db: Session = Depends(get_db), curre
                 "fecha": ev.fecha.isoformat() if ev.fecha else None
             })
 
-        # --- Reportes de conducta ---
-        # El alumno se entera por aquí de cada falta que le registran el
-        # auxiliar o su tutor, con la falta y los puntos que le cuesta.
+    # --- Reportes de conducta ---
+    # El alumno se entera por aquí de cada falta que le registran el
+    # auxiliar o su tutor, con la falta y los puntos que le cuesta.
+    if alumno and notif.activa("ALUMNO.conducta", cfg):
         reportes = (_q_reportes_conducta(db, alumno.id_alumno, anio_activo)
                     .options(joinedload(models_psi.ReporteConducta.nivel))
                     .order_by(models_psi.ReporteConducta.fecha_reporte.desc())
@@ -1344,7 +1356,8 @@ def obtener_notificaciones(id_usuario: int, db: Session = Depends(get_db), curre
                 "fecha": r.fecha_reporte.isoformat() if r.fecha_reporte else None,
             })
 
-        # --- Citas de psicología programadas ---
+    # --- Citas de psicología programadas ---
+    if alumno and notif.activa("ALUMNO.cita", cfg):
         citas = (_q_citas_programadas(db, alumno.id_alumno)
                  .order_by(models_psi.CitaPsicologia.fecha_cita.asc())
                  .limit(TOPE_CITAS).all())
@@ -1359,7 +1372,8 @@ def obtener_notificaciones(id_usuario: int, db: Session = Depends(get_db), curre
                 "fecha": cita.fecha_cita.isoformat()
             })
 
-        # --- Inscripciones abiertas (verano o nuevo año académico) ---
+    # --- Inscripciones abiertas (verano o nuevo año académico) ---
+    if alumno and notif.activa("ALUMNO.inscripcion", cfg):
         for a in _anios_inscripcion_abierta(db, alumno.id_alumno):
             if (a.tipo or "REGULAR").strip().upper() == "VERANO":
                 mensaje = (f"Están abiertas las inscripciones del año académico de verano "
@@ -1376,11 +1390,11 @@ def obtener_notificaciones(id_usuario: int, db: Session = Depends(get_db), curre
                 "fecha": a.fin_inscripcion.isoformat() if a.fin_inscripcion else None,
             })
 
-    rol = current_user.get("rol")
-
     # --- C. EVENTOS DEL CALENDARIO ---
     q_eventos = db.query(models_web.Evento).filter(models_web.Evento.activo == True)
-    if rol == "ADMIN":
+    if not notif.activa_para_rol(rol, "evento", cfg):
+        eventos = []
+    elif rol == "ADMIN":
         # El administrador ve TODOS los eventos del calendario
         eventos = q_eventos.order_by(models_web.Evento.fecha_inicio.desc()).all()
     else:
@@ -1397,15 +1411,17 @@ def obtener_notificaciones(id_usuario: int, db: Session = Depends(get_db), curre
         })
 
     # --- D. MENSAJES RECIBIDOS (Comunes para todos) ---
-    mensajes = db.query(models_vr.Mensaje).join(
-        models_vr.Conversacion,
-        models_vr.Mensaje.id_conversacion == models_vr.Conversacion.id_conversacion
-    ).filter(
-        models_vr.Mensaje.remitente_id != id_usuario,
-        models_vr.Mensaje.leido == False,
-        (models_vr.Conversacion.usuario1_id == id_usuario) |
-        (models_vr.Conversacion.usuario2_id == id_usuario)
-    ).order_by(models_vr.Mensaje.fecha_envio.desc()).limit(TOPE_MENSAJES).all()
+    mensajes = []
+    if notif.activa_para_rol(rol, "mensaje", cfg):
+        mensajes = db.query(models_vr.Mensaje).join(
+            models_vr.Conversacion,
+            models_vr.Mensaje.id_conversacion == models_vr.Conversacion.id_conversacion
+        ).filter(
+            models_vr.Mensaje.remitente_id != id_usuario,
+            models_vr.Mensaje.leido == False,
+            (models_vr.Conversacion.usuario1_id == id_usuario) |
+            (models_vr.Conversacion.usuario2_id == id_usuario)
+        ).order_by(models_vr.Mensaje.fecha_envio.desc()).limit(TOPE_MENSAJES).all()
 
     for m in mensajes:
         contenido = m.contenido or ""
@@ -1441,6 +1457,9 @@ def contador_notificaciones(id_usuario: int, db: Session = Depends(get_db), curr
 
     total = 0
     rol = current_user.get("rol")
+    # Mismos interruptores que la lista: si no, el badge contaría avisos que
+    # la lista ya no enseña y nunca se apagaría.
+    cfg = notif.configuracion()
 
     # El rol viene del token firmado, así que se puede usar para buscar solo el
     # perfil que corresponde. Antes se consultaban docente Y alumno en todas las
@@ -1450,7 +1469,7 @@ def contador_notificaciones(id_usuario: int, db: Session = Depends(get_db), curr
     docente = None
     if rol == "DOCENTE":
         docente = db.query(models_doc.Docente).filter(models_doc.Docente.id_usuario == id_usuario).first()
-    if docente:
+    if docente and notif.activa("DOCENTE.entrega", cfg):
         c = db.query(models_vr.EntregaTarea).join(models_vr.Tarea).join(models_mn.CargaAcademica).filter(
             models_mn.CargaAcademica.id_docente == docente.id_docente,
             models_mn.CargaAcademica.id_anio_escolar == id_anio_activo
@@ -1462,47 +1481,56 @@ def contador_notificaciones(id_usuario: int, db: Session = Depends(get_db), curr
     if rol == "ALUMNO":
         alumno = db.query(models_al.Alumno).filter(models_al.Alumno.id_usuario == id_usuario).first()
     if alumno:
-        total += min(db.query(models_vr.EntregaTarea).filter(
-            models_vr.EntregaTarea.id_alumno == alumno.id_alumno,
-            models_vr.EntregaTarea.calificacion != None
-        ).count(), TOPE_NOTAS_ALUMNO)
+        if notif.activa("ALUMNO.nota", cfg):
+            total += min(db.query(models_vr.EntregaTarea).filter(
+                models_vr.EntregaTarea.id_alumno == alumno.id_alumno,
+                models_vr.EntregaTarea.calificacion != None
+            ).count(), TOPE_NOTAS_ALUMNO)
 
-        total += db.query(models_fi.Pago).join(models_en.Matricula).filter(
-            models_fi.Pago.id_alumno == alumno.id_alumno,
-            models_fi.Pago.estado == "PENDIENTE",
-            models_en.Matricula.id_anio_escolar == id_anio_activo
-        ).count()
+        if notif.activa("ALUMNO.pago", cfg):
+            total += db.query(models_fi.Pago).join(models_en.Matricula).filter(
+                models_fi.Pago.id_alumno == alumno.id_alumno,
+                models_fi.Pago.estado == "PENDIENTE",
+                models_en.Matricula.id_anio_escolar == id_anio_activo
+            ).count()
 
         # Los mismos filtros que la lista, pero contando en vez de traer filas.
-        ae_activo = consultas_ac.anio_activo(db)
-        total += min(_q_reportes_conducta(db, alumno.id_alumno, ae_activo).count(), TOPE_CONDUCTA)
-        total += min(_q_citas_programadas(db, alumno.id_alumno).count(), TOPE_CITAS)
-        total += len(_anios_inscripcion_abierta(db, alumno.id_alumno))
+        if notif.activa("ALUMNO.conducta", cfg):
+            ae_activo = consultas_ac.anio_activo(db)
+            total += min(_q_reportes_conducta(db, alumno.id_alumno, ae_activo).count(), TOPE_CONDUCTA)
+        if notif.activa("ALUMNO.cita", cfg):
+            total += min(_q_citas_programadas(db, alumno.id_alumno).count(), TOPE_CITAS)
+        if notif.activa("ALUMNO.inscripcion", cfg):
+            total += len(_anios_inscripcion_abierta(db, alumno.id_alumno))
 
         # Situación académica (nivelación / repitencia), tope 2
-        from app.modules.verano import models as models_verano
-        total += min(db.query(models_verano.EvaluacionFinal).filter(
-            models_verano.EvaluacionFinal.id_alumno == alumno.id_alumno,
-            models_verano.EvaluacionFinal.resultado != "PROMOVIDO"
-        ).count(), TOPE_EVALUACIONES)
+        if notif.activa("ALUMNO.academico", cfg):
+            from app.modules.verano import models as models_verano
+            total += min(db.query(models_verano.EvaluacionFinal).filter(
+                models_verano.EvaluacionFinal.id_alumno == alumno.id_alumno,
+                models_verano.EvaluacionFinal.resultado != "PROMOVIDO"
+            ).count(), TOPE_EVALUACIONES)
 
     # --- C. EVENTOS (todos para ADMIN, próximos 3 para el resto) ---
     q_eventos = db.query(models_web.Evento).filter(models_web.Evento.activo == True)
-    if rol == "ADMIN":
+    if not notif.activa_para_rol(rol, "evento", cfg):
+        pass
+    elif rol == "ADMIN":
         total += q_eventos.count()
     else:
         total += min(q_eventos.filter(models_web.Evento.fecha_inicio >= date.today()).count(), TOPE_EVENTOS)
 
     # --- D. MENSAJES NO LEÍDOS (tope 10) ---
-    total += min(db.query(models_vr.Mensaje).join(
-        models_vr.Conversacion,
-        models_vr.Mensaje.id_conversacion == models_vr.Conversacion.id_conversacion
-    ).filter(
-        models_vr.Mensaje.remitente_id != id_usuario,
-        models_vr.Mensaje.leido == False,
-        (models_vr.Conversacion.usuario1_id == id_usuario) |
-        (models_vr.Conversacion.usuario2_id == id_usuario)
-    ).count(), TOPE_MENSAJES)
+    if notif.activa_para_rol(rol, "mensaje", cfg):
+        total += min(db.query(models_vr.Mensaje).join(
+            models_vr.Conversacion,
+            models_vr.Mensaje.id_conversacion == models_vr.Conversacion.id_conversacion
+        ).filter(
+            models_vr.Mensaje.remitente_id != id_usuario,
+            models_vr.Mensaje.leido == False,
+            (models_vr.Conversacion.usuario1_id == id_usuario) |
+            (models_vr.Conversacion.usuario2_id == id_usuario)
+        ).count(), TOPE_MENSAJES)
 
     return {"total": total}
 

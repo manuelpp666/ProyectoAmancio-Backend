@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 from app.db.database import SessionLocal, get_db
 from app.core.util.security import require_roles, require_service_key
 from app.core.util import email as correo
+from app.core.util import notificaciones as notif
 
 from . import service as mantenimiento
 
@@ -47,6 +48,8 @@ def _avisar_del_disco(informe: dict) -> None:
     if not disco.get("en_alerta"):
         return
     if not correo.smtp_configurado():
+        return
+    if not notif.activa("ADMIN.disco"):
         return
 
     sesion = None
