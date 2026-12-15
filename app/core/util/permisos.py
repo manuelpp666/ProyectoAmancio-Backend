@@ -12,8 +12,8 @@ EL CATÁLOGO
     Una pestaña con acciones no es un booleano sino un diccionario:
         {"ver": True, "agregar": True, "editar": True, "eliminar": True}
     `ver` es la casilla de siempre (entrar a la pestaña). Las acciones solo
-    aparecen en las pestañas que de verdad las tienen: «Notas Finales» solo lee,
-    así que sigue siendo un booleano.
+    aparecen en las pestañas que de verdad las tienen: «Reporte de Asistencia»
+    solo lee, así que sigue siendo un booleano.
 
 LO QUE SE COMPRUEBA AQUÍ
     Las ESCRITURAS. `requiere_permiso` va en el decorador de cada ruta que
@@ -53,7 +53,9 @@ CATALOGO = {
         "postulantes": _pestana("editar"),
         "renovaciones": _pestana("editar"),
         "verano": _pestana("editar"),
-        "notas": _pestana(),
+        # Las notas en sí solo se leen; «editar» es encender o apagar si los
+        # alumnos las ven en su campus (core/util/visibilidad_notas.py).
+        "notas": _pestana("editar"),
         "asistencia": _pestana(),
         "faltas": _pestana("agregar", "editar", "eliminar"),
     },
@@ -151,6 +153,9 @@ VERBOS_POR_PESTANA = {
     },
     "notificaciones": {
         "editar": "activar o desactivar notificaciones",
+    },
+    "gestion_estudiantes.notas": {
+        "editar": "cambiar la visibilidad de las notas",
     },
 }
 

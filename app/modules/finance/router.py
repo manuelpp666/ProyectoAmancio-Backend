@@ -12,6 +12,7 @@ from app.core.util.permisos import requiere_permiso, exigir_permiso
 from sqlalchemy.exc import SQLAlchemyError
 from . import models, schemas
 from . import ajustes
+from . import cargos_anuales
 from app.modules.academic import models as academic_models
 from app.modules.users.alumno import models as user_models
 from app.modules.enrollment import models as er_models
@@ -544,6 +545,9 @@ def notificar_pago_bcp(payload: schemas.BCPWebhookPayload, db: Session = Depends
         if solicitud:
             solicitud.estado = "PAGADO_PENDIENTE_REV"
 
+    # Una matrícula pagada por el banco genera sus pensiones igual que en caja.
+    cargos_anuales.generar_por_pago_seguro(db, pago, "BCP-WEBHOOK")
+
     # Admisión a verano si el pago corresponde a una inscripción de verano
     try:
         from app.modules.verano import service as verano_service
@@ -833,87 +837,11 @@ def _cobrar_en_caja(db: Session, pago: "models.Pago", fecha_pago: Optional[datet
         if solicitud:
             solicitud.estado = "PAGADO_PENDIENTE_REV"
 
-    tipo_pago = db.query(models.TipoPago).filter(models.TipoPago.id_tipo_pago == pago.id_tipo_pago).first()
-
-    if tipo_pago and tipo_pago.categoria == 'MATRICULA':
-        anio_escolar = db.query(academic_models.AnioEscolar).filter(
-            academic_models.AnioEscolar.activo == True
-        ).first()
-
-        if not anio_escolar:
-            return "Pago confirmado. No hay año escolar activo para generar pensiones."
-
-        # --- PENSIONES: un pago por cada mes del año escolar ---
-        plantillas_pension = db.query(models.TipoPago).filter(
-            models.TipoPago.categoria == 'PENSION',
-            models.TipoPago.activo == True
-        ).all()
-
-        for plantilla in plantillas_pension:
-            # El DD de fecha_vencimiento define el día de vencimiento de cada mes
-            _, dia_venc = map(int, plantilla.fecha_vencimiento.split("-"))
-
-            fecha_iter = anio_escolar.fecha_inicio.replace(day=1)
-            fecha_fin_ae = anio_escolar.fecha_fin.replace(day=1)
-
-            while fecha_iter <= fecha_fin_ae:
-                mes = fecha_iter.month
-                anio = fecha_iter.year
-                concepto = f"PENSION {NOMBRES_MES[mes]} {anio}"
-
-                ultimo_dia = calendar.monthrange(anio, mes)[1]
-                fecha_venc_real = date(anio, mes, min(dia_venc, ultimo_dia))
-
-                existe = db.query(models.Pago).filter(
-                    models.Pago.id_alumno == pago.id_alumno,
-                    models.Pago.concepto == concepto
-                ).first()
-
-                if not existe:
-                    db.add(models.Pago(
-                        id_alumno=pago.id_alumno,
-                        id_tipo_pago=plantilla.id_tipo_pago,
-                        concepto=concepto,
-                        monto=plantilla.costo,
-                        mora=0,
-                        monto_total=plantilla.costo,
-                        estado="PENDIENTE",
-                        fecha_vencimiento=fecha_venc_real
-                    ))
-
-                if mes == 12:
-                    fecha_iter = date(anio + 1, 1, 1)
-                else:
-                    fecha_iter = date(anio, mes + 1, 1)
-
-        # --- MÓDULOS: un pago único por cada plantilla activa ---
-        plantillas_modulo = db.query(models.TipoPago).filter(
-            models.TipoPago.categoria == 'MODULO',
-            models.TipoPago.activo == True
-        ).all()
-
-        for plantilla in plantillas_modulo:
-            mes_venc, dia_venc = map(int, plantilla.fecha_vencimiento.split("-"))
-            anio_venc = anio_escolar.fecha_inicio.year
-            ultimo_dia = calendar.monthrange(anio_venc, mes_venc)[1]
-            fecha_venc_real = date(anio_venc, mes_venc, min(dia_venc, ultimo_dia))
-
-            existe = db.query(models.Pago).filter(
-                models.Pago.id_alumno == pago.id_alumno,
-                models.Pago.id_tipo_pago == plantilla.id_tipo_pago
-            ).first()
-
-            if not existe:
-                db.add(models.Pago(
-                    id_alumno=pago.id_alumno,
-                    id_tipo_pago=plantilla.id_tipo_pago,
-                    concepto=plantilla.nombre,
-                    monto=plantilla.costo,
-                    mora=0,
-                    monto_total=plantilla.costo,
-                    estado="PENDIENTE",
-                    fecha_vencimiento=fecha_venc_real
-                ))
+    # Una MATRÍCULA genera las pensiones y módulos de su año (el de la
+    # matrícula del alumno, no necesariamente el activo). Es la misma función
+    # que usan los pagos que llegan por el banco: ver finance/cargos_anuales.py.
+    # Sin punto de guardado a propósito: en caja, si falla, no se cobra nada.
+    cargos = cargos_anuales.generar_por_pago(db, pago)
 
     # Admisión a verano: si este pago corresponde a una inscripción de verano,
     # se admite al alumno y se crea su matrícula de verano.
@@ -923,8 +851,10 @@ def _cobrar_en_caja(db: Session, pago: "models.Pago", fecha_pago: Optional[datet
     except Exception as e:
         print(f"Error procesando pago de verano {pago.id_pago}: {e}")
 
-    if tipo_pago and tipo_pago.categoria == 'MATRICULA':
-        return "Pago confirmado y pagos del año generados."
+    if cargos is not None:
+        if not cargos.get("anio"):
+            return "Pago confirmado. No hay un año escolar vigente para generar las pensiones."
+        return f"Pago confirmado y pagos del año {cargos['anio']} generados."
     return "Pago confirmado."
 
 @router.put("/pagos/{id_pago}", response_model=schemas.PagoResponse, dependencies=[Depends(requiere_permiso("tramites_finanzas", "recaudacion", "editar"))])
@@ -973,6 +903,20 @@ def _validar_acceso_pagos_alumno(id_alumno: int, current_user: dict, db: Session
         raise HTTPException(status_code=403, detail="No puedes ver los pagos de otro alumno")
 
 
+def condicion_cuota_vencida(hoy: date):
+    """Filtro SQL de «cuota que el alumno ya debía haber pagado».
+
+    Lo comparten `_deuda_vencida` y el conteo del panel de visibilidad de notas
+    (core/util/visibilidad_notas.py), para que los dos cuenten lo mismo.
+    """
+    return and_(
+        models.Pago.estado.in_(["PENDIENTE", "VENCIDO"]),
+        or_(models.Pago.estado == "VENCIDO",
+            and_(models.Pago.fecha_vencimiento.isnot(None),
+                 models.Pago.fecha_vencimiento < hoy)),
+    )
+
+
 def _deuda_vencida(db: Session, id_alumno: int) -> dict:
     """Lo que el alumno debía haber pagado y no pagó.
 
@@ -987,10 +931,7 @@ def _deuda_vencida(db: Session, id_alumno: int) -> dict:
     hoy = date.today()
     cuotas = db.query(models.Pago).filter(
         models.Pago.id_alumno == id_alumno,
-        models.Pago.estado.in_(["PENDIENTE", "VENCIDO"]),
-        or_(models.Pago.estado == "VENCIDO",
-            and_(models.Pago.fecha_vencimiento.isnot(None),
-                 models.Pago.fecha_vencimiento < hoy)),
+        condicion_cuota_vencida(hoy),
     ).order_by(models.Pago.fecha_vencimiento.asc()).all()
 
     total = Decimal("0.00")

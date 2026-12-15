@@ -16,6 +16,14 @@ from app.modules.virtual.traslado import trasladar_entregas
 from app.modules.users import models as users_models
 from app.modules.academic import models as academic_models
 from app.modules.finance import models as finance_models
+from app.core.util.permisos import exigir_permiso, tiene_permiso
+from sqlalchemy.exc import SQLAlchemyError
+from pydantic import BaseModel, Field
+import logging
+from . import servicio_matricula
+from .servicio_matricula import ErrorMatricula
+
+logger = logging.getLogger("matricula")
 
 # CAMBIO CLAVE: Prefijo "/enrollment" para coincidir con el frontend
 router = APIRouter(prefix="/enrollment", tags=["Matrícula"])
@@ -143,176 +151,57 @@ def _heredar_seccion(db: Session, mat_origen, id_anio_destino: str,
         colar a un alumno de más en un aula completa es peor que dejar el hueco
         a la vista.
     """
-    if not mat_origen or not mat_origen.id_seccion:
-        return None
-
-    anterior = db.query(academic_models.Seccion).filter(
-        academic_models.Seccion.id_seccion == mat_origen.id_seccion
-    ).first()
-    if not anterior:
-        return None
-
-    buscado = _normalizar_nombre_seccion(anterior.nombre)
-    if not buscado:
-        return None
-
-    candidatas = db.query(academic_models.Seccion).filter(
-        academic_models.Seccion.id_anio_escolar == id_anio_destino,
-        academic_models.Seccion.id_grado == id_grado_destino,
-    ).all()
-
-    for sec in candidatas:
-        if _normalizar_nombre_seccion(sec.nombre) != buscado:
-            continue
-        ocupadas = db.query(models.Matricula).filter(
-            models.Matricula.id_seccion == sec.id_seccion,
-            models.Matricula.id_anio_escolar == id_anio_destino,
-        ).count()
-        if ocupadas >= (sec.vacantes or 0):
-            return None          # existe, pero está llena
-        return sec.id_seccion
-
-    return None
+    # La regla vive en servicio_matricula (la usa también la renovación manual).
+    return servicio_matricula.heredar_seccion(db, mat_origen, id_anio_destino, id_grado_destino)
 
 
 def _calcular_siguiente_grado(db: Session, grado_actual: academic_models.Grado):
     """Calcula el grado al que pasaría el alumno el próximo año (o None si egresa)."""
-    # 1. Siguiente grado dentro del mismo nivel
-    siguiente = db.query(academic_models.Grado).filter(
-        academic_models.Grado.id_nivel == grado_actual.id_nivel,
-        academic_models.Grado.orden == grado_actual.orden + 1
-    ).first()
-    if siguiente:
-        return siguiente
-
-    # 2. Si terminó Primaria, pasa al primer grado de Secundaria
-    nivel_actual = db.query(academic_models.Nivel).filter(
-        academic_models.Nivel.id_nivel == grado_actual.id_nivel
-    ).first()
-    if nivel_actual and "primaria" in nivel_actual.nombre.lower():
-        nivel_secundaria = db.query(academic_models.Nivel).filter(
-            academic_models.Nivel.nombre.ilike("%secundaria%")
-        ).first()
-        if nivel_secundaria:
-            return db.query(academic_models.Grado).filter(
-                academic_models.Grado.id_nivel == nivel_secundaria.id_nivel,
-                academic_models.Grado.orden == 1
-            ).first()
-
-    # 3. Terminó Secundaria: egresa
-    return None
+    return servicio_matricula.siguiente_grado(db, grado_actual)
 
 
-def _info_renovacion(db: Session, id_usuario: int):
-    """Arma toda la información de renovación para un alumno."""
-    alumno = db.query(alumno_models.Alumno).filter(alumno_models.Alumno.id_usuario == id_usuario).first()
+def _info_renovacion(db: Session, id_usuario: int, bloquear: bool = False):
+    """Arma toda la información de renovación para un alumno.
+
+    El año destino se busca por tipo y fechas (servicio_matricula.situacion_regular),
+    no como «año activo + 1»: el código del año es libre y puede coincidir con
+    el del verano, y en diciembre ya no hay año activo aunque sea cuando se
+    renueva. `bloquear` toma la fila del alumno para que dos envíos a la vez no
+    creen dos solicitudes.
+    """
+    q = db.query(alumno_models.Alumno).filter(alumno_models.Alumno.id_usuario == id_usuario)
+    alumno = (q.with_for_update() if bloquear else q).first()
     if not alumno:
         raise HTTPException(status_code=404, detail="Alumno no encontrado")
 
-    anio_activo = db.query(academic_models.AnioEscolar).filter(
-        academic_models.AnioEscolar.activo == True,
-        academic_models.AnioEscolar.tipo == "REGULAR"
-    ).first()
-    if not anio_activo:
-        anio_activo = db.query(academic_models.AnioEscolar).filter(academic_models.AnioEscolar.activo == True).first()
-    if not anio_activo:
-        raise HTTPException(status_code=400, detail="No hay un año escolar activo")
+    sit = servicio_matricula.situacion_regular(db, alumno)
+    origen = sit["origen"]
+    destino = sit["destino"]
+    anio_destino = destino.id_anio_escolar if destino else None
 
-    matricula = db.query(models.Matricula).options(
-        joinedload(models.Matricula.grado), joinedload(models.Matricula.seccion)
-    ).filter(
-        models.Matricula.id_alumno == alumno.id_alumno,
-        models.Matricula.id_anio_escolar == anio_activo.id_anio_escolar
-    ).first()
+    # Grado destino: la misma regla que usa la aprobación (repite → mismo grado).
+    calc = servicio_matricula.calcular_destino(db, alumno.id_alumno, origen)
+    requiere_reincorporacion = sit["requiere_reincorporacion"]
+    grado_destino = calc["grado"] if origen and not requiere_reincorporacion else None
+    egresa = bool(origen and not requiere_reincorporacion and calc["egresa"])
 
-    # El año destino es el siguiente año calendario al activo (ej: 2026 -> 2027)
-    try:
-        anio_destino = str(int(str(anio_activo.id_anio_escolar)[:4]) + 1)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="No se pudo calcular el próximo año escolar")
-
-    # --- Situación académica del año de origen (repite / requiere nivelación) ---
-    from app.modules.verano import service as verano_service
-    evaluacion = verano_service.ultima_evaluacion(db, alumno.id_alumno, anio_activo.id_anio_escolar)
-    condicion_academica = evaluacion.resultado if evaluacion else None
-    repite = bool(evaluacion and evaluacion.resultado == "REPITE")
-
-    # Validar si el alumno requiere reincorporación asistida
-    # (por estar en RETIRADO o por tener una brecha de años sin matrícula en el año activo)
-    ultima_mat_regular = db.query(models.Matricula).options(
-        joinedload(models.Matricula.grado)
-    ).filter(
-        models.Matricula.id_alumno == alumno.id_alumno,
-        models.Matricula.tipo_matricula == "REGULAR"
-    ).order_by(models.Matricula.id_matricula.desc()).first()
-
-    requiere_reincorporacion = False
-    motivo_reincorporacion = None
-
-    if alumno.estado_ingreso == "RETIRADO":
-        requiere_reincorporacion = True
-        motivo_reincorporacion = (
-            "Tu cuenta se encuentra en condición de RETIRADO. Para ingresar al nuevo año lectivo, "
-            "debes realizar tu proceso de Reincorporación directamente con la Administración del colegio."
-        )
-    elif not matricula:
-        requiere_reincorporacion = True
-        anio_ult = ultima_mat_regular.id_anio_escolar if ultima_mat_regular else "años anteriores"
-        motivo_reincorporacion = (
-            f"Tu última matrícula regular registrada corresponde al año {anio_ult}. "
-            "Al haber una interrupción en tus periodos lectivos o no contar con matrícula en el año activo, "
-            "tu grado de ingreso debe ser verificado por la Administración con tu Certificado Oficial de Estudios. "
-            "Por favor acércate a Secretaría / Dirección para tu Reincorporación."
-        )
-
-    grado_destino = None
-    egresa = False
-    if matricula and matricula.grado and not requiere_reincorporacion:
-        if repite:
-            # Repite el año: se queda en el mismo grado
-            grado_destino = matricula.grado.nombre
-        else:
-            siguiente = _calcular_siguiente_grado(db, matricula.grado)
-            if siguiente:
-                grado_destino = siguiente.nombre
-            else:
-                egresa = True
-
-    ya_matriculado_destino = db.query(models.Matricula).filter(
-        models.Matricula.id_alumno == alumno.id_alumno,
-        models.Matricula.id_anio_escolar == anio_destino
-    ).first() is not None
+    ya_matriculado_destino = sit["matricula_destino"] is not None
 
     solicitudes = db.query(models.SolicitudMatricula).filter(
         models.SolicitudMatricula.id_alumno == alumno.id_alumno
     ).order_by(models.SolicitudMatricula.fecha_solicitud.desc()).all()
 
-    solicitud_en_curso = any(
+    solicitud_en_curso = bool(anio_destino) and any(
         s.anio_destino == anio_destino and s.estado in ["PENDIENTE", "APROBADA"]
         for s in solicitudes
     )
 
     # --- VENTANA DE INSCRIPCIÓN DEL AÑO DESTINO ---
     hoy = date.today()
-    anio_destino_obj = db.query(academic_models.AnioEscolar).filter(
-        academic_models.AnioEscolar.id_anio_escolar == anio_destino
-    ).first()
-
-    inscripcion_estado = "NO_CONFIGURADO"  # NO_CONFIGURADO / PROXIMAMENTE / ABIERTA / CERRADA
-    inscripciones_abiertas = False
-    fecha_inicio_insc = None
-    fecha_fin_insc = None
-
-    if anio_destino_obj and anio_destino_obj.inicio_inscripcion and anio_destino_obj.fin_inscripcion:
-        fecha_inicio_insc = anio_destino_obj.inicio_inscripcion
-        fecha_fin_insc = anio_destino_obj.fin_inscripcion
-        if hoy < fecha_inicio_insc:
-            inscripcion_estado = "PROXIMAMENTE"
-        elif hoy > fecha_fin_insc:
-            inscripcion_estado = "CERRADA"
-        else:
-            inscripcion_estado = "ABIERTA"
-            inscripciones_abiertas = True
+    inscripcion_estado = servicio_matricula.estado_inscripcion(destino) if destino else "NO_CONFIGURADO"
+    inscripciones_abiertas = inscripcion_estado == "ABIERTA"
+    fecha_inicio_insc = destino.inicio_inscripcion if destino else None
+    fecha_fin_insc = destino.fin_inscripcion if destino else None
 
     # --- ESTAR AL DÍA EN LOS PAGOS ---
     pagos_vencidos = db.query(finance_models.Pago).filter(
@@ -342,13 +231,14 @@ def _info_renovacion(db: Session, id_usuario: int):
 
     return {
         "alumno": alumno,
-        "anio_activo": anio_activo,
-        "matricula": matricula,
+        "anio_origen": sit["anio_origen"],
+        "matricula": origen,
+        "matricula_actual": sit["matricula_actual"],
         "anio_destino": anio_destino,
         "grado_destino": grado_destino,
         "egresa": egresa,
-        "repite": repite,
-        "condicion_academica": condicion_academica,
+        "repite": bool(origen and calc["repite"]),
+        "condicion_academica": calc["evaluacion"],
         "ya_matriculado_destino": ya_matriculado_destino,
         "solicitudes": solicitudes,
         "solicitud_en_curso": solicitud_en_curso,
@@ -360,11 +250,11 @@ def _info_renovacion(db: Session, id_usuario: int):
         "deuda_vencida": float(deuda_vencida),
         "pagos_vencidos": detalle_deuda,
         "requiere_reincorporacion": requiere_reincorporacion,
-        "motivo_reincorporacion": motivo_reincorporacion,
+        "motivo_reincorporacion": sit["motivo_reincorporacion"],
         "puede_solicitar": (
-            bool(matricula) and not egresa and not ya_matriculado_destino
-            and not solicitud_en_curso and inscripciones_abiertas
-            and al_dia and not requiere_reincorporacion
+            bool(origen) and bool(destino) and bool(grado_destino) and not egresa
+            and not ya_matriculado_destino and not solicitud_en_curso
+            and inscripciones_abiertas and al_dia and not requiere_reincorporacion
         )
     }
 
@@ -376,7 +266,7 @@ def obtener_info_renovacion(id_usuario: int, db: Session = Depends(get_db), curr
 
     info = _info_renovacion(db, id_usuario)
     alumno = info["alumno"]
-    matricula = info["matricula"]
+    matricula = info["matricula_actual"]
 
     return {
         "alumno": {
@@ -421,7 +311,7 @@ def solicitar_renovacion(data: schemas.SolicitudMatriculaCreate, db: Session = D
     if current_user.get("rol") != "ALUMNO" or current_user.get("id") != data.id_usuario:
         raise HTTPException(status_code=403, detail="Solo el propio alumno puede solicitar su renovación")
 
-    info = _info_renovacion(db, data.id_usuario)
+    info = _info_renovacion(db, data.id_usuario, bloquear=True)
 
     if info.get("requiere_reincorporacion"):
         raise HTTPException(
@@ -430,13 +320,15 @@ def solicitar_renovacion(data: schemas.SolicitudMatriculaCreate, db: Session = D
         )
 
     if not info["matricula"]:
-        raise HTTPException(status_code=400, detail="No tienes una matrícula activa este año, no es posible renovar")
+        raise HTTPException(status_code=400, detail="No tienes una matrícula regular desde la cual renovar.")
+    if not info["anio_destino"]:
+        raise HTTPException(status_code=400, detail="El colegio aún no ha creado el próximo año académico regular.")
     if info["egresa"]:
         raise HTTPException(status_code=400, detail="Estás culminando el último grado, no aplica renovación de matrícula")
     if info["ya_matriculado_destino"]:
         raise HTTPException(status_code=400, detail=f"Ya tienes matrícula registrada para el año {info['anio_destino']}")
     if info["solicitud_en_curso"]:
-        raise HTTPException(status_code=400, detail="Ya tienes una solicitud de renovación en curso para el próximo año")
+        raise HTTPException(status_code=409, detail=f"Ya tienes una solicitud de renovación en curso para el año {info['anio_destino']}.")
     if not info["inscripciones_abiertas"]:
         if info["inscripcion_estado"] == "PROXIMAMENTE":
             raise HTTPException(status_code=400, detail="Las inscripciones para el próximo año aún no están abiertas")
@@ -458,14 +350,21 @@ def solicitar_renovacion(data: schemas.SolicitudMatriculaCreate, db: Session = D
 
     nueva = models.SolicitudMatricula(
         id_alumno=info["alumno"].id_alumno,
-        id_anio_escolar_origen=info["anio_activo"].id_anio_escolar,
+        id_anio_escolar_origen=info["matricula"].id_anio_escolar,
         anio_destino=info["anio_destino"],
         grado_destino=info["grado_destino"],
-        comentario=data.comentario,
+        comentario=(data.comentario or "").strip()[:500] or None,
         estado="PENDIENTE"
     )
     db.add(nueva)
-    db.commit()
+    try:
+        db.commit()
+    except SQLAlchemyError as e:
+        db.rollback()
+        logger.error("No se pudo registrar la solicitud de renovación del usuario %s: %s",
+                     data.id_usuario, str(e).splitlines()[0][:200])
+        raise HTTPException(status_code=503,
+                            detail="No se pudo registrar tu solicitud. Inténtalo de nuevo en unos minutos.")
     db.refresh(nueva)
     return nueva
 
@@ -541,9 +440,11 @@ def decidir_solicitud_renovacion(
     if current_user.get("rol") != "ADMIN":
         raise HTTPException(status_code=403, detail="No tienes permisos para esta acción")
 
+    # Bloqueada: dos administradores aprobando a la vez no crean dos matrículas
+    # ni dos cobros (el segundo la ve ya APROBADA).
     solicitud = db.query(models.SolicitudMatricula).filter(
         models.SolicitudMatricula.id_solicitud_matricula == id_solicitud
-    ).first()
+    ).with_for_update().first()
     if not solicitud:
         raise HTTPException(status_code=404, detail="Solicitud no encontrada")
 
@@ -567,6 +468,14 @@ def decidir_solicitud_renovacion(
             status_code=400,
             detail=f"El año escolar {solicitud.anio_destino} no existe. Créalo antes de aprobar la renovación."
         )
+    # Ni de verano ni ya terminado: ahí no cabe una matrícula regular (el año
+    # destino se calcula como «activo + 1» y puede coincidir con el de verano).
+    try:
+        servicio_matricula.validar_anio(db, solicitud.anio_destino)
+    except ErrorMatricula as e:
+        raise HTTPException(status_code=e.status,
+                            detail=e.mensaje + " No se puede aprobar esta solicitud: usa «Renovar manualmente» "
+                                               "y elige el año regular correcto.")
 
     # 2. Evitar duplicar matrícula
     ya_existe = db.query(models.Matricula).filter(
@@ -583,28 +492,13 @@ def decidir_solicitud_renovacion(
             models.Matricula.id_anio_escolar == solicitud.id_anio_escolar_origen
         ).first()
 
-        # Situación académica: repite (mismo grado) o requiere nivelación (condicionada)
-        from app.modules.verano import service as verano_service
-        evaluacion = verano_service.ultima_evaluacion(db, solicitud.id_alumno, solicitud.id_anio_escolar_origen)
-        repite = bool(evaluacion and evaluacion.resultado == "REPITE")
-
-        id_grado_destino = None
-        tipo_matricula = "REGULAR"
-        condicion_nueva = "NORMAL"
-        if mat_origen:
-            tipo_matricula = mat_origen.tipo_matricula or "REGULAR"
-            if mat_origen.grado:
-                if repite:
-                    id_grado_destino = mat_origen.grado.id_grado  # se queda en el mismo grado
-                    condicion_nueva = "REPITE"
-                else:
-                    siguiente = _calcular_siguiente_grado(db, mat_origen.grado)
-                    if siguiente:
-                        id_grado_destino = siguiente.id_grado
-                    # Si no se niveló (aún tiene cursos desaprobados pendientes),
-                    # pasa de año con matrícula condicionada (apoyo adicional).
-                    if verano_service.tiene_desaprobados_pendientes(db, solicitud.id_alumno):
-                        condicion_nueva = "CONDICIONADA"
+        # Grado y condición: la misma regla que la renovación manual
+        # (servicio_matricula.calcular_destino): repite → mismo grado; si no,
+        # el siguiente, CONDICIONADA si aún tiene cursos sin recuperar.
+        destino_calc = servicio_matricula.calcular_destino(db, solicitud.id_alumno, mat_origen)
+        id_grado_destino = destino_calc["id_grado"]
+        tipo_matricula = destino_calc["tipo_matricula"]
+        condicion_nueva = destino_calc["condicion"]
 
         if not id_grado_destino:
             raise HTTPException(
@@ -630,11 +524,29 @@ def decidir_solicitud_renovacion(
         )
         db.add(nueva_matricula)
 
+        # Cobro de matrícula del año nuevo, atado a esta matrícula: al pagarlo
+        # se generan sus pensiones. Si falta la plantilla no se aprueba nada.
+        alumno_sol = db.query(alumno_models.Alumno).filter(
+            alumno_models.Alumno.id_alumno == solicitud.id_alumno).first()
+        try:
+            servicio_matricula.crear_cobro_renovacion(db, alumno_sol, nueva_matricula, anio_destino_obj)
+        except ErrorMatricula as e:
+            db.rollback()
+            raise HTTPException(status_code=e.status, detail=e.mensaje)
+
     solicitud.estado = "APROBADA"
     solicitud.respuesta_admin = decision.respuesta_admin or "Renovación aprobada. Tu matrícula para el próximo año fue registrada."
-    db.commit()
+    try:
+        db.commit()
+    except SQLAlchemyError as e:
+        db.rollback()
+        logger.error("No se pudo aprobar la renovación %s: %s", id_solicitud, str(e).splitlines()[0][:200])
+        raise HTTPException(status_code=503,
+                            detail="No se pudo guardar la aprobación. No se cambió nada; inténtalo de nuevo.")
     db.refresh(solicitud)
-    return {"mensaje": "Solicitud aprobada y matrícula registrada", "estado": solicitud.estado}
+    return {"mensaje": ("Solicitud aprobada, matrícula registrada y cobro de matrícula generado"
+                        if not ya_existe else "Solicitud aprobada (ya tenía matrícula en ese año)"),
+            "estado": solicitud.estado}
 
 
 # --- EXONERACIONES ---
@@ -655,82 +567,73 @@ def listar_no_renovados(
     current_user: dict = Depends(get_current_user)
 ):
     """
-    Lista todos los alumnos que estuvieron como ESTUDIANTE en el año activo
-    pero que no tienen matrícula registrada para el siguiente año escolar (excluyendo egresados).
+    Lista los alumnos (aún ESTUDIANTE) que no se matricularon en el año regular
+    siguiente al suyo (excluye a los que egresan).
+
+    Los años se buscan por tipo y fechas, no por «año activo ± 1»: el código del
+    año es libre (puede ser «2027-1» o coincidir con el del verano) y en
+    diciembre ya no hay año activo. «Año en curso» es el último REGULAR que ya
+    empezó, aunque haya terminado.
     """
     if current_user.get("rol") != "ADMIN":
         raise HTTPException(status_code=403, detail="No tienes permisos para ver esta información")
 
-    anio_activo = db.query(academic_models.AnioEscolar).filter(
-        academic_models.AnioEscolar.activo == True,
-        academic_models.AnioEscolar.tipo == "REGULAR"
-    ).first()
-    if not anio_activo:
-        anio_activo = db.query(academic_models.AnioEscolar).filter(academic_models.AnioEscolar.activo == True).first()
-    if not anio_activo:
+    hoy = date.today()
+    AE = academic_models.AnioEscolar
+    anio_actual = (db.query(AE)
+                   .filter(AE.tipo == "REGULAR", AE.fecha_inicio.isnot(None), AE.fecha_inicio <= hoy)
+                   .order_by(AE.fecha_inicio.desc()).first())
+    if not anio_actual:
         return {
             "anio_activo": None,
             "anio_destino": None,
             "inscripcion_estado": "NO_CONFIGURADO",
             "fin_inscripcion": None,
             "total_no_renovados": 0,
+            "mensaje": "No hay ningún año regular registrado.",
             "alumnos": []
         }
 
-    try:
-        anio_destino = str(int(str(anio_activo.id_anio_escolar)[:4]) + 1)
-        anio_anterior = str(int(str(anio_activo.id_anio_escolar)[:4]) - 1)
-    except ValueError:
-        anio_destino = None
-        anio_anterior = None
+    anio_siguiente = servicio_matricula.proximo_anio_regular(db, anio_actual)
+    anio_anterior = (db.query(AE)
+                     .filter(AE.tipo == "REGULAR", AE.fecha_inicio < anio_actual.fecha_inicio)
+                     .order_by(AE.fecha_inicio.desc()).first())
 
-    anio_destino_obj = None
-    inscripcion_estado = "NO_CONFIGURADO"
-    fin_inscripcion = None
-    if anio_destino:
-        anio_destino_obj = db.query(academic_models.AnioEscolar).filter(
-            academic_models.AnioEscolar.id_anio_escolar == anio_destino
-        ).first()
+    inscripcion_estado = (servicio_matricula.estado_inscripcion(anio_siguiente)
+                          if anio_siguiente else "NO_CONFIGURADO")
+    fin_inscripcion = (anio_siguiente.fin_inscripcion.isoformat()
+                       if anio_siguiente and anio_siguiente.fin_inscripcion else None)
+    id_siguiente = anio_siguiente.id_anio_escolar if anio_siguiente else None
 
-    hoy = date.today()
-    if anio_destino_obj and anio_destino_obj.inicio_inscripcion and anio_destino_obj.fin_inscripcion:
-        fin_inscripcion = anio_destino_obj.fin_inscripcion.isoformat()
-        if hoy < anio_destino_obj.inicio_inscripcion:
-            inscripcion_estado = "PROXIMAMENTE"
-        elif hoy > anio_destino_obj.fin_inscripcion:
-            inscripcion_estado = "CERRADA"
-        else:
-            inscripcion_estado = "ABIERTA"
-
-    # Evaluamos si el periodo de inscripciones del próximo año ya cerró:
     if inscripcion_estado == "CERRADA":
-        # CASO 1: El periodo de inscripciones para el próximo año (ej: 2027) YA CERRÓ formalmente.
-        # Identificamos qué alumnos del año activo no renovaron.
-        anio_origen_eval = anio_activo.id_anio_escolar
-        anio_destino_eval = anio_destino
-        mensaje = f"Periodo de renovación para {anio_destino} cerrado el {fin_inscripcion}. Los siguientes estudiantes no registraron matrícula."
-    elif anio_anterior and db.query(models.Matricula).filter(models.Matricula.id_anio_escolar == anio_anterior).first():
-        # CASO 2: Revisar rezagados del año anterior (ej: 2025) que nunca se matricularon en el año activo actual (2026).
-        anio_origen_eval = anio_anterior
-        anio_destino_eval = anio_activo.id_anio_escolar
-        mensaje = f"Alumnos matriculados en {anio_anterior} que no registraron matrícula para el año activo {anio_activo.id_anio_escolar}."
+        # CASO 1: cerró la inscripción del año siguiente: quiénes del año en
+        # curso no se matricularon.
+        origen, destino = anio_actual, anio_siguiente
+        mensaje = (f"Periodo de renovación para {destino.id_anio_escolar} cerrado el {fin_inscripcion}. "
+                   "Los siguientes estudiantes no registraron matrícula.")
+    elif anio_anterior and db.query(models.Matricula).filter(
+            models.Matricula.id_anio_escolar == anio_anterior.id_anio_escolar).first():
+        # CASO 2: rezagados del año anterior que no se matricularon en el año en curso.
+        origen, destino = anio_anterior, anio_actual
+        mensaje = (f"Alumnos matriculados en {anio_anterior.id_anio_escolar} que no registraron matrícula "
+                   f"para el año {anio_actual.id_anio_escolar}.")
     else:
-        # CASO 3: Las inscripciones para el próximo año aún no existen o están abiertas/por abrir.
-        # Los estudiantes activos del año en curso no deben marcarse como no renovados para no retirarlos prematuramente.
+        # CASO 3: la inscripción del año siguiente no existe, está abierta o por
+        # abrir: nadie se marca como no renovado antes de tiempo.
         return {
-            "anio_activo": anio_activo.id_anio_escolar,
-            "anio_destino": anio_destino,
+            "anio_activo": anio_actual.id_anio_escolar,
+            "anio_destino": id_siguiente,
             "inscripcion_estado": inscripcion_estado,
             "fin_inscripcion": fin_inscripcion,
             "total_no_renovados": 0,
             "mensaje": (
-                f"El periodo de inscripciones para {anio_destino or 'el próximo año'} se encuentra '{inscripcion_estado}'. "
+                f"El periodo de inscripciones para {id_siguiente or 'el próximo año'} se encuentra '{inscripcion_estado}'. "
                 "Los estudiantes activos continúan cursando sus clases normalmente hasta que venza el plazo de renovación."
             ),
             "alumnos": []
         }
 
-    # 1. Obtener todas las matrículas del año origen de alumnos que siguen como ESTUDIANTE
+    # 1. Matrículas del año origen de alumnos que siguen como ESTUDIANTE
     matriculas_origen = (
         db.query(models.Matricula)
         .options(
@@ -740,36 +643,34 @@ def listar_no_renovados(
         )
         .join(alumno_models.Alumno, alumno_models.Alumno.id_alumno == models.Matricula.id_alumno)
         .filter(
-            models.Matricula.id_anio_escolar == anio_origen_eval,
+            models.Matricula.id_anio_escolar == origen.id_anio_escolar,
             alumno_models.Alumno.estado_ingreso == "ESTUDIANTE"
         )
         .all()
     )
 
-    # 2. Ids de alumnos que ya tienen matrícula en el año destino
-    ids_matriculados_destino = set()
-    if anio_destino_eval:
-        ids_matriculados_destino = {
-            m.id_alumno for m in db.query(models.Matricula.id_alumno)
-            .filter(models.Matricula.id_anio_escolar == anio_destino_eval)
-            .all()
-        }
+    # 2. Quien tenga matrícula en CUALQUIER año regular posterior al origen ya
+    # renovó (aunque no sea justo el siguiente): esta lista alimenta el retiro
+    # masivo, así que ante la duda el alumno no entra.
+    ids_con_matricula_posterior = {
+        fila.id_alumno for fila in db.query(models.Matricula.id_alumno)
+        .join(AE, AE.id_anio_escolar == models.Matricula.id_anio_escolar)
+        .filter(AE.tipo == "REGULAR", AE.fecha_inicio > origen.fecha_inicio)
+        .all()
+    }
 
+    from app.modules.verano import service as verano_service
     alumnos_no_renovados = []
     for m in matriculas_origen:
         alumno = m.alumno
-        if not alumno or alumno.id_alumno in ids_matriculados_destino:
+        if not alumno or alumno.id_alumno in ids_con_matricula_posterior:
             continue
 
-        # Verificar si egresa (si terminó el último grado de secundaria)
-        if m.grado:
-            siguiente_grado = _calcular_siguiente_grado(db, m.grado)
-            if siguiente_grado is None:
-                # Egresó del colegio (terminó 5to secundaria) -> no cuenta como no renovado
+        # Egresa (terminó el último grado), salvo que repita: no es «no renovado».
+        if m.grado and _calcular_siguiente_grado(db, m.grado) is None:
+            ev = verano_service.ultima_evaluacion(db, alumno.id_alumno, origen.id_anio_escolar)
+            if not (ev and ev.resultado == "REPITE"):
                 continue
-
-        grado_nombre = m.grado.nombre if m.grado else "—"
-        seccion_nombre = m.seccion.nombre if m.seccion else "—"
 
         alumnos_no_renovados.append({
             "id_alumno": alumno.id_alumno,
@@ -778,20 +679,19 @@ def listar_no_renovados(
             "nombres": alumno.nombres or "",
             "apellidos": alumno.apellidos or "",
             "nombre_completo": f"{alumno.apellidos or ''}, {alumno.nombres or ''}".strip(),
-            "grado_actual": grado_nombre,
-            "seccion_actual": seccion_nombre,
-            "anio_origen": anio_origen_eval,
-            "anio_destino": anio_destino_eval,
+            "grado_actual": m.grado.nombre if m.grado else "—",
+            "seccion_actual": m.seccion.nombre if m.seccion else "—",
+            "anio_origen": origen.id_anio_escolar,
+            "anio_destino": destino.id_anio_escolar,
             "tiene_usuario": alumno.id_usuario is not None,
         })
 
-    # Ordenar alfabéticamente por apellidos
     alumnos_no_renovados.sort(key=lambda a: a["nombre_completo"])
 
     return {
-        "anio_activo": anio_activo.id_anio_escolar,
-        "anio_destino": anio_destino_eval,
-        "anio_origen": anio_origen_eval,
+        "anio_activo": anio_actual.id_anio_escolar,
+        "anio_destino": destino.id_anio_escolar,
+        "anio_origen": origen.id_anio_escolar,
         "inscripcion_estado": inscripcion_estado,
         "fin_inscripcion": fin_inscripcion,
         "total_no_renovados": len(alumnos_no_renovados),
@@ -856,10 +756,140 @@ def procesar_retiro_no_renovados(
             if usuario:
                 usuario.activo = False
 
-    db.commit()
+    try:
+        db.commit()
+    except SQLAlchemyError as e:
+        db.rollback()
+        logger.error("No se pudo procesar el retiro de no renovados: %s", str(e).splitlines()[0][:200])
+        raise HTTPException(status_code=503,
+                            detail="No se pudo procesar el retiro. No se cambió nada; inténtalo de nuevo.")
 
     return {
         "message": f"Se procesó el retiro de {len(alumnos_db)} estudiante(s) no renovados exitosamente.",
         "procesados": len(alumnos_db),
         "ids_procesados": ids_a_retirar
+    }
+
+
+# ---------------------------------------------------------------------------
+# INSCRIPCIÓN EN UN AÑO ELEGIDO Y RENOVACIÓN MANUAL (PANEL)
+# ---------------------------------------------------------------------------
+# La lógica está en servicio_matricula.py. Aquí solo permisos, transacción y
+# traducción de errores.
+
+def _exigir_alguno(db: Session, current_user: dict, *rutas: tuple) -> None:
+    """403 si el ADMIN no puede entrar a ninguna de esas pestañas."""
+    from app.modules.personal.models import Administrador
+    admin = db.query(Administrador).filter(Administrador.id_usuario == current_user.get("id")).first()
+    if not admin or not any(tiene_permiso(admin.permisos, *r) for r in rutas):
+        raise HTTPException(status_code=403,
+                            detail="No tienes permiso para inscribir ni renovar estudiantes.")
+
+
+def _http(e: ErrorMatricula) -> HTTPException:
+    return HTTPException(status_code=e.status, detail=e.detalle())
+
+
+@router.get("/opciones-inscripcion")
+def opciones_inscripcion(
+    id_anio: Optional[str] = None,
+    id_grado: Optional[int] = None,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles("ADMIN")),
+):
+    """Años en los que se puede inscribir, el sugerido, y —si se indica año y
+    grado— sus secciones con cupo y los cobros que se generarían."""
+    _exigir_alguno(db, current_user, ("gestion_estudiantes", "estudiantes"),
+                   ("gestion_estudiantes", "renovaciones"))
+    anios = servicio_matricula.anios_inscribibles(db)
+    salida = {
+        "anios": [servicio_matricula.serializar_anio(a) for a in anios],
+        "anio_sugerido": servicio_matricula.anio_sugerido(anios),
+        "secciones": [],
+        "cobros": [],
+        "aviso_cobros": None,
+    }
+    if id_anio:
+        try:
+            anio = servicio_matricula.validar_anio(db, id_anio)
+            if id_grado:
+                servicio_matricula.validar_grado(db, id_grado)
+                salida["secciones"] = servicio_matricula.secciones_del_grado(db, anio.id_anio_escolar, id_grado)
+        except ErrorMatricula as e:
+            raise _http(e)
+        try:
+            salida["cobros"] = servicio_matricula.vista_cobros(db, anio)
+        except ErrorMatricula as e:
+            salida["aviso_cobros"] = e.mensaje
+    return salida
+
+
+@router.get("/renovacion-manual/vista-previa")
+def vista_previa_renovacion_manual(
+    id_alumno: int,
+    id_anio_destino: str,
+    id_grado: Optional[int] = None,
+    id_seccion: Optional[int] = None,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles("ADMIN")),
+):
+    """Lo que pasaría al renovar: grado, condición, sección, deuda y avisos.
+    No escribe nada."""
+    exigir_permiso(db, current_user, "gestion_estudiantes", "renovaciones")
+    try:
+        analisis = servicio_matricula.analizar_renovacion(db, id_alumno, id_anio_destino, id_grado, id_seccion)
+    except ErrorMatricula as e:
+        raise _http(e)
+    return servicio_matricula.serializar_analisis(analisis)
+
+
+class RenovacionManualRequest(BaseModel):
+    id_alumno: int
+    id_anio_destino: str = Field(..., min_length=1, max_length=6)
+    # Opcionales: sin ellos se usan el grado calculado y la sección heredada.
+    id_grado: Optional[int] = None
+    id_seccion: Optional[int] = None
+    # Si tiene cuotas vencidas, hay que confirmarlo (409 DEUDA_POR_CONFIRMAR si no).
+    confirmar_deuda: bool = False
+    comentario: Optional[str] = Field(None, max_length=500)
+
+
+@router.post("/renovacion-manual", status_code=status.HTTP_201_CREATED,
+             dependencies=[Depends(requiere_permiso("gestion_estudiantes", "renovaciones", "editar"))])
+def renovar_matricula_manual(
+    datos: RenovacionManualRequest,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_roles("ADMIN")),
+):
+    """Renueva la matrícula de un alumno sin que la pida, en el año elegido.
+
+    No depende de las fechas de inscripción. Crea la matrícula y deja la
+    renovación como APROBADA (aprobando la pendiente si la había), todo en una
+    sola transacción.
+    """
+    try:
+        resultado = servicio_matricula.renovar(
+            db, datos.id_alumno, datos.id_anio_destino, datos.id_grado, datos.id_seccion,
+            datos.confirmar_deuda, datos.comentario)
+        db.commit()
+    except ErrorMatricula as e:
+        db.rollback()
+        raise _http(e)
+    except SQLAlchemyError as e:
+        db.rollback()
+        logger.error("No se pudo renovar la matrícula del alumno %s: %s",
+                     datos.id_alumno, str(e).splitlines()[0][:200])
+        raise HTTPException(status_code=503,
+                            detail="No se pudo guardar la renovación. No se cambió nada; inténtalo de nuevo.")
+
+    logger.info("Renovación manual por el usuario %s: alumno %s → %s, %s%s",
+                current_user.get("id"), datos.id_alumno, resultado["anio"], resultado["grado"],
+                " (con deuda confirmada)" if datos.confirmar_deuda else "")
+    return {
+        "mensaje": (f"{resultado['alumno']} quedó matriculado en {resultado['anio']}, "
+                    f"{resultado['grado']}" + (f" «{resultado['seccion']}»" if resultado["seccion"] else
+                                                " (sin sección)") + ". "
+                    + ("Se generó su cobro de matrícula." if resultado["cobro"]["nuevo"]
+                       else "Ya tenía su cobro de matrícula de ese año; no se duplicó.")),
+        **resultado,
     }

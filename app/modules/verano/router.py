@@ -1,3 +1,4 @@
+import logging
 from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks
 from sqlalchemy.orm import Session, joinedload
 from typing import List, Optional
@@ -45,13 +46,28 @@ def _anio_verano_vigente(db: Session):
 
 
 def _grado_actual_alumno(db: Session, id_alumno: int):
-    """Grado de la matrícula REGULAR más reciente del alumno."""
-    mat = db.query(en_models.Matricula).options(
+    """Grado de la matrícula REGULAR más reciente del alumno en un año que ya
+    empezó.
+
+    Si ya renovó para el año siguiente, esa matrícula nueva no cuenta: el aula
+    de verano se calcula desde el grado que cursó (el verano va entre los dos
+    años). Si solo tiene matrículas en años que aún no empiezan, o ninguna con
+    año conocido, se usa la más reciente, como antes.
+    """
+    base = db.query(en_models.Matricula).options(
         joinedload(en_models.Matricula.grado)
     ).filter(
         en_models.Matricula.id_alumno == id_alumno,
         en_models.Matricula.tipo_matricula != "VERANO",
-    ).order_by(en_models.Matricula.id_matricula.desc()).first()
+    )
+    mat = (base.join(ac_models.AnioEscolar,
+                     ac_models.AnioEscolar.id_anio_escolar == en_models.Matricula.id_anio_escolar)
+           .filter(ac_models.AnioEscolar.tipo == "REGULAR",
+                   ac_models.AnioEscolar.fecha_inicio <= date.today())
+           .order_by(ac_models.AnioEscolar.fecha_inicio.desc(), en_models.Matricula.id_matricula.desc())
+           .first())
+    if not mat:
+        mat = base.order_by(en_models.Matricula.id_matricula.desc()).first()
     return mat.grado if mat else None
 
 
@@ -253,7 +269,9 @@ def inscribir_interno(datos: schemas.InscripcionVeranoInterno, background_tasks:
     if current_user.get("rol") != "ALUMNO" or current_user.get("id") != datos.id_usuario:
         raise HTTPException(status_code=403, detail="Solo el propio alumno puede inscribirse")
 
-    alumno = db.query(Alumno).filter(Alumno.id_usuario == datos.id_usuario).first()
+    # Fila del alumno bloqueada: dos clics seguidos no crean dos inscripciones
+    # ni dos pagos de verano (el segundo encuentra la primera).
+    alumno = db.query(Alumno).filter(Alumno.id_usuario == datos.id_usuario).with_for_update().first()
     if not alumno:
         raise HTTPException(status_code=404, detail="Alumno no encontrado")
 
@@ -266,7 +284,7 @@ def inscribir_interno(datos: schemas.InscripcionVeranoInterno, background_tasks:
         models.SolicitudVerano.id_anio_escolar == anio.id_anio_escolar,
     ).first()
     if ya:
-        raise HTTPException(status_code=400, detail="Ya tienes una inscripción de verano registrada.")
+        raise HTTPException(status_code=409, detail="Ya tienes una inscripción de verano registrada.")
 
     evaluacion = service.ultima_evaluacion(db, alumno.id_alumno)
     if evaluacion and evaluacion.resultado == "REPITE":
@@ -282,8 +300,34 @@ def inscribir_interno(datos: schemas.InscripcionVeranoInterno, background_tasks:
             detail="Tienes cursos por nivelar. Debes inscribirte en la modalidad de nivelación."
         )
 
+    if datos.modalidad == "NIVELACION" and not pendientes:
+        raise HTTPException(status_code=400, detail="No tienes cursos por nivelar: elige cursos o talleres.")
+
     grado = _grado_actual_alumno(db, alumno.id_alumno)
     aula, _clave, _lbl = service.grupo_de_alumno(db, grado)
+
+    # Fuera de nivelación: lo elegido tiene que ser de verano y de su aula, y
+    # cada modalidad necesita al menos un curso / taller.
+    cursos_ids, talleres_ids = [], []
+    if not es_nivelacion:
+        if datos.modalidad not in ("CURSOS", "TALLER", "CURSOS_Y_TALLER"):
+            raise HTTPException(status_code=400, detail="Modalidad de verano no válida.")
+        opciones = (cursos_verano_por_grado(grado.id_grado, db) if grado
+                    else {"fijos": [], "talleres": []})
+        validos_fijos = {c["id_curso"] for c in opciones["fijos"]}
+        validos_talleres = {c["id_curso"] for c in opciones["talleres"]}
+        if datos.modalidad != "TALLER":
+            cursos_ids = list(dict.fromkeys(datos.cursos_ids or []))
+            if not cursos_ids:
+                raise HTTPException(status_code=400, detail="Elige al menos un curso de verano.")
+        if datos.modalidad != "CURSOS":
+            talleres_ids = list(dict.fromkeys(datos.talleres_ids or []))
+            if not talleres_ids:
+                raise HTTPException(status_code=400, detail="Elige al menos un taller.")
+        if set(cursos_ids) - validos_fijos or set(talleres_ids) - validos_talleres:
+            raise HTTPException(status_code=400,
+                                detail="Alguno de los cursos elegidos no corresponde a tu aula de verano. "
+                                       "Recarga la página y vuelve a elegir.")
 
     try:
         solicitud = models.SolicitudVerano(
@@ -304,7 +348,7 @@ def inscribir_interno(datos: schemas.InscripcionVeranoInterno, background_tasks:
                     id_solicitud_verano=solicitud.id, id_curso=cd.id_curso, es_taller=False
                 ))
         else:
-            _registrar_cursos_solicitud(db, solicitud.id, datos.cursos_ids, datos.talleres_ids)
+            _registrar_cursos_solicitud(db, solicitud.id, cursos_ids, talleres_ids)
 
         pago = service.crear_pago_verano(db, alumno, anio)
         solicitud.id_pago = pago.id_pago
@@ -332,7 +376,10 @@ def inscribir_interno(datos: schemas.InscripcionVeranoInterno, background_tasks:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=400, detail="Error al registrar la inscripción de verano.")
+        logging.getLogger("verano").error("No se pudo inscribir al verano al usuario %s: %s",
+                                          datos.id_usuario, str(e).splitlines()[0][:200] if str(e) else type(e).__name__)
+        raise HTTPException(status_code=503,
+                            detail="No se pudo registrar la inscripción de verano. No se cambió nada; inténtalo de nuevo.")
 
 
 # ---------------------------------------------------------------------------

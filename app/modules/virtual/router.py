@@ -19,6 +19,7 @@ from app.modules.users.docente import models as models_doc
 from app.modules.personal import models as models_psi
 from app.core.util.security import get_current_user, ensure_owner_or_roles
 from app.core.util import archivos
+from app.core.util import visibilidad_notas
 from app.core.util import media as media_util
 from . import models, schemas
 
@@ -931,6 +932,11 @@ def obtener_mis_notas(id_carga: int, id_alumno: int, db: Session = Depends(get_d
         alumno = db.query(models_al.Alumno).filter(models_al.Alumno.id_alumno == id_alumno).first()
         if not alumno or alumno.id_usuario != current_user.get("id"):
             raise HTTPException(status_code=403, detail="No puedes ver las notas de otro alumno")
+    # Al alumno se le niegan si el colegio ocultó las notas (o no está al día
+    # y así se pidió). Al ADMIN nunca.
+    visibilidad = visibilidad_notas.estado_para_usuario(db, current_user, id_alumno)
+    if not visibilidad["visible"]:
+        raise HTTPException(status_code=403, detail=visibilidad_notas.detalle_403(visibilidad))
     # Trae todas las tareas del curso
     tareas = db.query(models.Tarea).filter(models.Tarea.id_carga_academica == id_carga).all()
     
@@ -1173,6 +1179,13 @@ def obtener_detalle_tarea_estudiante(id_tarea: int, id_usuario: int, db: Session
             models.EntregaTarea.id_alumno == alumno.id_alumno
         ).first()
 
+    # Con las notas ocultas la tarea se sigue viendo y entregando; solo
+    # desaparece el número. El comentario del docente se mantiene: sirve para
+    # aprender y no es la nota.
+    visibilidad = visibilidad_notas.estado_para_usuario(
+        db, current_user, alumno.id_alumno if alumno else None)
+    ocultar_nota = not visibilidad["visible"]
+
     # 3. Construimos una respuesta combinada
     return {
         "id_tarea": tarea.id_tarea,
@@ -1181,7 +1194,8 @@ def obtener_detalle_tarea_estudiante(id_tarea: int, id_usuario: int, db: Session
         "fecha_entrega": tarea.fecha_entrega,
         "bimestre": tarea.bimestre,
         "entregado": True if (entrega and entrega.archivo_url) else False,
-        "nota": entrega.calificacion if entrega else None,
+        "nota": None if (ocultar_nota or not entrega) else entrega.calificacion,
+        "nota_oculta": visibilidad_notas.resumen_publico(visibilidad),
         "peso": tarea.peso,
         "archivo_adjunto_url": tarea.archivo_adjunto_url,
         "retroalimentacion_docente": entrega.retroalimentacion_docente if entrega else None,

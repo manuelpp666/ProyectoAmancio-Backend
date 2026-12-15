@@ -1,11 +1,14 @@
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks, Query
+from pydantic import BaseModel
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import func, extract, or_
-from sqlalchemy.exc import OperationalError, ProgrammingError
+from sqlalchemy.exc import OperationalError, ProgrammingError, SQLAlchemyError
 from typing import List, Optional
 from datetime import datetime, date, timedelta
 from app.db.database import get_db
-from app.core.util.permisos import requiere_permiso
+from app.core.util.permisos import exigir_permiso, requiere_permiso
 from app.modules.academic import models as models_ac
 from app.modules.academic import consultas as consultas_ac
 from app.modules.users.alumno import models as models_al
@@ -18,9 +21,10 @@ from app.modules.web import models as models_web
 from app.modules.behavior import models as models_psi
 from app.modules.horario import models as models_hr
 from app.modules.users.relacion_familiar import models as models_rel
-from app.core.util.security import get_current_user, ensure_owner_or_roles
+from app.core.util.security import get_current_user, ensure_owner_or_roles, require_roles
 from .service import enviar_notificaciones_asistencia, ESTADOS_NOTIFICABLES
 from app.core.util import notificaciones as notif
+from app.core.util import visibilidad_notas
 from . import models, schemas
 from . import notas_automaticas
 
@@ -546,6 +550,12 @@ def obtener_detalle_curso_estudiante(
     if not matricula:
         raise HTTPException(status_code=404, detail="No tienes matrícula registrada en este año escolar")
 
+    # Si el colegio ocultó las notas (o el alumno no está al día y así se
+    # pidió), el curso se ve igual, pero sin ningún número: ni el resumen ni
+    # la nota de cada tarea. Lo decide el servidor, no la pantalla.
+    visibilidad = visibilidad_notas.estado_para_usuario(db, current_user, alumno.id_alumno)
+    ocultar_notas = not visibilidad["visible"]
+
     # 2. Obtener el curso y la Carga Académica (para las tareas y el docente)
     curso = db.query(models_ac.Curso).filter(models_ac.Curso.id_curso == id_curso).first()
     if not curso:
@@ -594,14 +604,17 @@ def obtener_detalle_curso_estudiante(
         "curso_info": {"id": id_curso, "anio": anio},
         "curso_nombre": curso.nombre,
         "docente_nombre": docente_nombre,
-        "notas": notas,
+        "notas": None if ocultar_notas else notas,
+        # null cuando se ven; si no, {motivo, mensaje} para que la pantalla
+        # diga «Nota oculta» en vez de «sin calificar».
+        "notas_ocultas": visibilidad_notas.resumen_publico(visibilidad),
         "tareas": [
             {
                 "id_tarea": t.Tarea.id_tarea,
                 "titulo": t.Tarea.titulo,
                 "fecha_entrega": t.Tarea.fecha_entrega,
                 "entregado": t.fecha_envio is not None,
-                "nota": t.calificacion,
+                "nota": None if ocultar_notas else t.calificacion,
                 "peso": t.Tarea.peso,
                 "bimestre": t.Tarea.bimestre
             } for t in tareas_query
@@ -630,6 +643,12 @@ def obtener_resumen_notas_estudiante(
     alumno = db.query(models_al.Alumno).filter(models_al.Alumno.id_usuario == id_usuario).first()
     if not alumno:
         raise HTTPException(status_code=404, detail="Alumno no encontrado")
+
+    # Notas ocultas por el colegio o por deuda vencida: 403 con un código
+    # propio, para que la pantalla enseñe el motivo y no un error genérico.
+    visibilidad = visibilidad_notas.estado_para_usuario(db, current_user, alumno.id_alumno)
+    if not visibilidad["visible"]:
+        raise HTTPException(status_code=403, detail=visibilidad_notas.detalle_403(visibilidad))
 
     # 2. Obtener matrícula
     matricula = db.query(models_en.Matricula).filter(
@@ -1289,7 +1308,10 @@ def obtener_notificaciones(id_usuario: int, db: Session = Depends(get_db), curre
 
     # --- B. ALUMNO ---
     alumno = db.query(models_al.Alumno).filter(models_al.Alumno.id_usuario == id_usuario).first()
-    if alumno and notif.activa("ALUMNO.nota", cfg):
+    # «Nota recibida en …: 17» enseña la nota: con las notas ocultas no sale.
+    # El contador de abajo aplica la misma condición.
+    if (alumno and notif.activa("ALUMNO.nota", cfg)
+            and visibilidad_notas.estado_para_usuario(db, current_user, alumno.id_alumno)["visible"]):
         calificaciones = db.query(models_vr.EntregaTarea)\
             .options(joinedload(models_vr.EntregaTarea.tarea))\
             .filter(models_vr.EntregaTarea.id_alumno == alumno.id_alumno, models_vr.EntregaTarea.calificacion != None)\
@@ -1481,7 +1503,8 @@ def contador_notificaciones(id_usuario: int, db: Session = Depends(get_db), curr
     if rol == "ALUMNO":
         alumno = db.query(models_al.Alumno).filter(models_al.Alumno.id_usuario == id_usuario).first()
     if alumno:
-        if notif.activa("ALUMNO.nota", cfg):
+        if (notif.activa("ALUMNO.nota", cfg)
+                and visibilidad_notas.estado_para_usuario(db, current_user, alumno.id_alumno)["visible"]):
             total += min(db.query(models_vr.EntregaTarea).filter(
                 models_vr.EntregaTarea.id_alumno == alumno.id_alumno,
                 models_vr.EntregaTarea.calificacion != None
@@ -1956,3 +1979,84 @@ def obtener_asistencia_estudiante(
             for r in registros
         ],
     }
+
+# ---------------------------------------------------------------------------
+# Visibilidad de notas para los alumnos (Gestión de Estudiantes → Notas Finales)
+# ---------------------------------------------------------------------------
+# La lógica está en app/core/util/visibilidad_notas.py; aquí solo las dos rutas
+# del panel. Leer exige poder entrar a «Notas Finales»; cambiar, además, la
+# acción «Cambiar visibilidad» de esa pestaña.
+
+_logger_visibilidad = logging.getLogger("visibilidad_notas")
+
+
+class CambiosVisibilidadNotas(BaseModel):
+    # Solo lo que cambió; lo que no se manda se queda como estaba.
+    visibles: Optional[bool] = None
+    solo_al_dia: Optional[bool] = None
+
+
+def _respuesta_visibilidad(db: Session, cfg: dict) -> dict:
+    from app.modules.personal.models import Administrador
+
+    autor = None
+    if cfg.get("actualizado_por"):
+        try:
+            admin = db.query(Administrador).filter(
+                Administrador.id_usuario == cfg["actualizado_por"]).first()
+            autor = f"{admin.nombres} {admin.apellidos}".strip() if admin else None
+        except SQLAlchemyError:
+            db.rollback()
+            autor = None
+
+    # El conteo es informativo: si falla, la pantalla sigue funcionando sin él.
+    try:
+        conteo = visibilidad_notas.alumnos_con_deuda(db)
+    except SQLAlchemyError as e:
+        db.rollback()
+        _logger_visibilidad.warning("No se pudo contar los alumnos con deuda: %s",
+                                    str(e).splitlines()[0][:150])
+        conteo = None
+
+    return {
+        "visibles": cfg["visibles"],
+        "solo_al_dia": cfg["solo_al_dia"],
+        "actualizado_por": autor,
+        "actualizado_en": cfg.get("actualizado_en"),
+        "conteo": conteo,
+    }
+
+
+@router.get("/visibilidad-notas")
+def ver_visibilidad_notas(db: Session = Depends(get_db),
+                          current_user: dict = Depends(require_roles("ADMIN"))):
+    exigir_permiso(db, current_user, "gestion_estudiantes", "notas")
+    # Sin caché: quien entra a la pantalla ve lo guardado, no lo que este
+    # proceso recordaba hace un minuto.
+    visibilidad_notas.olvidar_cache()
+    return _respuesta_visibilidad(db, visibilidad_notas.configuracion())
+
+
+@router.put("/visibilidad-notas",
+            dependencies=[Depends(requiere_permiso("gestion_estudiantes", "notas", "editar"))])
+def guardar_visibilidad_notas(datos: CambiosVisibilidadNotas,
+                              db: Session = Depends(get_db),
+                              current_user: dict = Depends(require_roles("ADMIN"))):
+    cambios = {k: v for k, v in datos.model_dump().items() if v is not None}
+    try:
+        cfg = visibilidad_notas.guardar(db, cambios, current_user.get("id"))
+    except visibilidad_notas.ConfiguracionInvalida as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(e))
+    except SQLAlchemyError as e:
+        db.rollback()
+        _logger_visibilidad.error("No se pudo guardar la visibilidad de notas: %s",
+                                  str(e).splitlines()[0][:200])
+        raise HTTPException(
+            status_code=503,
+            detail="No se pudo guardar en la base de datos. No se cambió nada; inténtalo de nuevo en un momento.")
+
+    _logger_visibilidad.info(
+        "Visibilidad de notas cambiada por el usuario %s: %s (ahora visibles=%s, solo_al_dia=%s)",
+        current_user.get("id"), cambios, cfg["visibles"], cfg["solo_al_dia"])
+    return _respuesta_visibilidad(db, cfg)

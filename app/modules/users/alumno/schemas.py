@@ -1,5 +1,5 @@
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from typing import Optional
+from typing import List, Optional
 from urllib.parse import urlparse
 from datetime import date
 from app.core.util.utils import DniStr # Importante
@@ -118,9 +118,18 @@ class GradoEnAlumno(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 # 2c. Alta desde el panel del administrador: alumno y apoderado en una sola operación
+class InscripcionNueva(BaseModel):
+    """Año (y sección opcional) en el que se matricula al alumno al registrarlo."""
+    id_anio_escolar: str = Field(..., min_length=1, max_length=6)
+    id_seccion: Optional[int] = None
+
+
 class AlumnoConFamiliarCreate(BaseModel):
     alumno: AlumnoCreate
     familiar: FamiliarAlumnoCreate
+    # Opcional para no romper a quien llame sin ella (se registra como antes,
+    # sin matrícula). El panel la manda siempre.
+    inscripcion: Optional[InscripcionNueva] = None
 
 
 class ReincorporarAlumnoRequest(BaseModel):
@@ -130,6 +139,13 @@ class ReincorporarAlumnoRequest(BaseModel):
 
 
 # 3. RESPONSE: Lo que se envía al Frontend
+class CobroIngresoPendiente(BaseModel):
+    """Una vacante o matrícula sin pagar, para avisarlo en la lista de alumnos."""
+    categoria: str          # VACANTE / MATRICULA
+    concepto: str
+    vencido: bool = False
+
+
 class AlumnoResponse(AlumnoBase):
     id_alumno: int
     id_usuario: Optional[int] = None
@@ -137,4 +153,7 @@ class AlumnoResponse(AlumnoBase):
     usuario: Optional[UsuarioEnAlumno] = None 
     motivo_rechazo: Optional[str] = None
     grado_ingreso: Optional[GradoEnAlumno] = None
+    # Cobros de VACANTE / MATRÍCULA que el alumno aún no paga. Solo lo rellena
+    # el listado de Gestión de Estudiantes; en el resto de respuestas va vacío.
+    cobros_ingreso_pendientes: List[CobroIngresoPendiente] = []
     model_config = ConfigDict(from_attributes=True)

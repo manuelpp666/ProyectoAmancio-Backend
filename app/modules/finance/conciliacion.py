@@ -30,6 +30,7 @@ from sqlalchemy.exc import ProgrammingError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
 
 from app.modules.finance import ajustes
+from app.modules.finance import cargos_anuales
 from app.modules.finance import models as fin
 from app.modules.finance.crep import (
     CabeceraCREP, CuotaCREP, ErrorFormatoBCP, PagoBCP,
@@ -613,6 +614,14 @@ def _conciliar_reporte(db: Session, indice: IndiceDeudas, reporte, lote,
                     cierre = "Aplicado automáticamente al conciliar"
                     if not simular:
                         _marcar_pagado(registro, pago)
+                        # Una matrícula pagada en el banco genera sus pensiones
+                        # igual que en caja. En un punto de guardado propio: si
+                        # falla, el cobro queda aplicado y el aviso sale aquí.
+                        if isinstance(registro, fin.Pago):
+                            nota_cargos = cargos_anuales.generar_por_pago_seguro(
+                                db, registro, "CONCILIACION")
+                            if nota_cargos:
+                                detalle = f"{detalle or ''} {nota_cargos}".strip()
                     # El índice se actualiza SIEMPRE, también al simular: es
                     # solo memoria, y sin ello la simulación contaría dos veces
                     # un cobro que aparece en dos archivos de la misma carga.
@@ -1599,6 +1608,8 @@ def importar_crep_inicial(db: Session, datos: bytes, nombre: str = "CREP.txt",
                 "archivo": nombre,
                 "nota": "La cuota ya no figuraba en el archivo de cobranza del BCP",
             }, ensure_ascii=False)
+            # Si era una matrícula, sus pensiones (no duplica las que ya tenga).
+            cargos_anuales.generar_por_pago_seguro(db, registro, "SINCRONIZACION_CREP")
 
     if not simular:
         # Queda constancia de que la puesta en marcha se hizo, con qué archivo
@@ -2027,6 +2038,7 @@ def resolver_movimiento(db: Session, id_movimiento: int, accion: str,
     if accion not in ("aplicar", "descartar"):
         raise ValueError("La acción debe ser 'aplicar' o 'descartar'")
 
+    nota_cargos = None
     cuota = None
     if accion == "aplicar":
         if id_pago:
@@ -2058,6 +2070,7 @@ def resolver_movimiento(db: Session, id_movimiento: int, accion: str,
                 "nota": nota,
             }, ensure_ascii=False)
             mov.id_pago = cuota.id_pago
+            nota_cargos = cargos_anuales.generar_por_pago_seguro(db, cuota, "RESOLUCION_MANUAL")
         else:
             mov.id_cuota_externa = cuota.id_cuota_externa
 
@@ -2072,6 +2085,9 @@ def resolver_movimiento(db: Session, id_movimiento: int, accion: str,
         "id_movimiento": mov.id_movimiento,
         "estado": mov.estado,
         "nota": mov.nota,
+        # Si la cuota era una matrícula: qué pensiones se generaron (o el aviso
+        # de que no se pudo).
+        "cargos": nota_cargos,
         "cuota_afectada": None if cuota is None else {
             "tipo": "pago" if isinstance(cuota, fin.Pago) else "externa",
             "id": getattr(cuota, "id_pago", None) or getattr(cuota, "id_cuota_externa", None),

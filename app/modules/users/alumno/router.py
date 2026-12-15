@@ -1,5 +1,8 @@
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import func, or_
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
 from typing import List
 from datetime import date, datetime
@@ -21,6 +24,7 @@ from app.core.util import busqueda as busqueda_util
 from . import models, schemas # Asegúrate de importar los modelos correctos
 
 router = APIRouter(prefix="/alumnos", tags=["Alumnos"])
+logger = logging.getLogger("alumnos")
 
 def _solo_admin(current_user: dict):
     if current_user.get("rol") != "ADMIN":
@@ -141,6 +145,23 @@ def crear_alumno_con_familiar(
         if not grado:
             raise HTTPException(status_code=400, detail="El grado seleccionado no existe.")
 
+    # Inscripción en el año elegido: se valida TODO antes de crear nada (año,
+    # grado, sección con cupo y que existan las plantillas de los cobros).
+    from app.modules.enrollment import servicio_matricula
+    from app.modules.enrollment import models as enrollment_models
+
+    anio_insc = None
+    if datos.inscripcion:
+        try:
+            anio_insc = servicio_matricula.validar_anio(db, datos.inscripcion.id_anio_escolar)
+            servicio_matricula.validar_grado(db, datos.alumno.id_grado_ingreso)
+            servicio_matricula.validar_seccion(db, datos.inscripcion.id_seccion, anio_insc,
+                                               datos.alumno.id_grado_ingreso)
+            servicio_matricula.plantillas_inscripcion(db)
+        except servicio_matricula.ErrorMatricula as e:
+            raise HTTPException(status_code=e.status, detail=e.mensaje)
+
+    matricula = None
     try:
         nuevo_alumno = models.Alumno(**datos.alumno.model_dump())
         db.add(nuevo_alumno)
@@ -157,19 +178,46 @@ def crear_alumno_con_familiar(
 
         # vincular_familiar reutiliza el apoderado si ya existe por DNI (caso hermanos)
         familiar = familiar_services.vincular_familiar(db, nuevo_alumno.id_alumno, familiar_data)
+
+        # Matrícula en el año elegido + cobros de vacante y matrícula, en la
+        # misma transacción: si algo falla, no queda el alumno a medias.
+        if anio_insc:
+            # Se vuelve a comprobar el cupo aquí, justo antes de ocuparlo.
+            servicio_matricula.validar_seccion(db, datos.inscripcion.id_seccion, anio_insc,
+                                               datos.alumno.id_grado_ingreso)
+            matricula = enrollment_models.Matricula(
+                id_anio_escolar=anio_insc.id_anio_escolar,
+                id_alumno=nuevo_alumno.id_alumno,
+                id_grado=datos.alumno.id_grado_ingreso,
+                id_seccion=datos.inscripcion.id_seccion or None,
+                estado="MATRICULADO",
+                tipo_matricula="REGULAR",
+                condicion="NORMAL",
+            )
+            db.add(matricula)
+            db.flush()
+            servicio_matricula.crear_cobros_inscripcion(db, nuevo_alumno, matricula, anio_insc)
+
         db.commit()
         db.refresh(nuevo_alumno)
     except HTTPException:
         db.rollback()
         raise
+    except servicio_matricula.ErrorMatricula as e:
+        db.rollback()
+        raise HTTPException(status_code=e.status, detail=e.mensaje)
     except Exception as e:
         db.rollback()
         print(f"Error en crear_alumno_con_familiar: {e}")
         raise HTTPException(status_code=400, detail="No se pudo registrar al estudiante. Verifique los datos.")
 
     return {
-        "message": "Estudiante y apoderado registrados correctamente",
+        "message": ("Estudiante y apoderado registrados correctamente"
+                    + (f", con matrícula en {anio_insc.id_anio_escolar} y sus cobros de vacante y matrícula."
+                       if matricula else ".")),
         "id_alumno": nuevo_alumno.id_alumno,
+        "id_matricula": matricula.id_matricula if matricula else None,
+        "anio_escolar": anio_insc.id_anio_escolar if anio_insc else None,
         "familiar": familiar_services.serializar_familiar(familiar, datos.familiar.tipo_parentesco),
     }
 
@@ -196,6 +244,8 @@ def listar_alumnos(
     if estado:
         val_estado = estado.upper().strip()
         if val_estado == "ESTUDIANTE":
+            # Solo ESTUDIANTE (decisión del colegio). El ADMITIDO, que aún no
+            # paga vacante y matrícula, sale en «Todos» con sus cobros pendientes.
             query = query.filter(models.Alumno.estado_ingreso == estados.ESTUDIANTE)
         elif val_estado == "RETIRADO":
             query = query.filter(models.Alumno.estado_ingreso == estados.RETIRADO)
@@ -207,7 +257,50 @@ def listar_alumnos(
     if termino:
         query = _filtrar_por_busqueda(query, termino)
 
-    return query.all()
+    alumnos = query.all()
+    _anotar_cobros_ingreso_pendientes(db, alumnos)
+    return alumnos
+
+
+def _anotar_cobros_ingreso_pendientes(db: Session, alumnos: list) -> None:
+    """Añade a cada alumno sus cobros de VACANTE / MATRÍCULA sin pagar.
+
+    Una sola consulta para toda la lista. Si falla, la lista sale igual (sin
+    el aviso): no saber si debe la matrícula no puede impedir ver a los alumnos.
+    """
+    if not alumnos:
+        return
+    hoy = date.today()
+    pendientes: dict[int, list[dict]] = {}
+    try:
+        ids = [a.id_alumno for a in alumnos]
+        filas = (
+            db.query(finance_models.Pago.id_alumno, finance_models.TipoPago.categoria,
+                     finance_models.Pago.concepto, finance_models.Pago.estado,
+                     finance_models.Pago.fecha_vencimiento)
+            .join(finance_models.TipoPago,
+                  finance_models.TipoPago.id_tipo_pago == finance_models.Pago.id_tipo_pago)
+            .filter(
+                finance_models.Pago.id_alumno.in_(ids),
+                finance_models.Pago.estado.in_(("PENDIENTE", "VENCIDO")),
+                finance_models.TipoPago.categoria.in_(("VACANTE", "MATRICULA")),
+            )
+            .order_by(finance_models.Pago.fecha_vencimiento)
+            .all()
+        )
+        for id_alumno, categoria, concepto, estado_pago, vence in filas:
+            pendientes.setdefault(id_alumno, []).append({
+                "categoria": categoria,
+                "concepto": concepto or categoria,
+                "vencido": estado_pago == "VENCIDO" or bool(vence and vence < hoy),
+            })
+    except SQLAlchemyError as e:
+        # Sin rollback: invalidaría los alumnos ya cargados que se van a devolver.
+        logger.error("No se pudieron leer los cobros de ingreso pendientes: %s",
+                     str(e).splitlines()[0][:200])
+        return
+    for a in alumnos:
+        a.cobros_ingreso_pendientes = pendientes.get(a.id_alumno, [])
 
 @router.get("/solicitudes-pendientes", response_model=List[schemas.AlumnoResponse])
 def listar_postulantes(
@@ -692,4 +785,4 @@ def reincorporar_estudiante(
         "id_seccion": datos.id_seccion,
         "id_matricula": matricula_actual.id_matricula
     }
-
+
