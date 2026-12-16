@@ -531,7 +531,10 @@ def procesar_pago_verano(db: Session, pago) -> bool:
             db.add(nuevo)
             db.flush()
             alumno.id_usuario = nuevo.id_usuario
-    alumno.estado_ingreso = estados_alumno.ESTUDIANTE
+    # El verano no es la matrícula del año: quien está SIN MATRICULA sigue así
+    # hasta que pague la del año regular.
+    if estados_alumno.normalizar(alumno.estado_ingreso) != estados_alumno.SIN_MATRICULA:
+        alumno.estado_ingreso = estados_alumno.ESTUDIANTE
 
     # Crear matrícula de verano (si no existe)
     matricula = db.query(en_models.Matricula).filter(

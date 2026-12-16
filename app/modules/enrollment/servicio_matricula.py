@@ -4,6 +4,7 @@ que se elija, y renovación manual de un alumno al año siguiente (u otro).
 
 Lo usan:
   * POST /alumnos/con-familiar           → inscribir al registrar (año, sección, cobros)
+  * POST /alumnos/decidir-admision/{id}  → inscribir al postulante que se admite
   * GET  /enrollment/opciones-inscripcion → años, secciones con cupo y cobros
   * GET/POST /enrollment/renovacion-manual
   * PATCH /enrollment/renovacion-solicitudes/{id}/decidir → mismo cálculo de grado
@@ -25,6 +26,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.modules.academic import models as ac
 from app.modules.enrollment import models as en
+from app.modules.finance import exoneracion_pago
 from app.modules.finance import models as fi
 from app.modules.users.alumno import estados
 from app.modules.users.alumno import models as al_models
@@ -84,6 +86,17 @@ def anio_sugerido(anios: list[ac.AnioEscolar]) -> Optional[str]:
             return a.id_anio_escolar
     activo = next((a for a in anios if a.activo), None)
     return (activo or anios[0]).id_anio_escolar
+
+
+def anio_con_inscripcion_abierta(db: Session) -> Optional[ac.AnioEscolar]:
+    """El año REGULAR en el que se inscribe a un postulante al admitirlo.
+
+    Tiene que tener hoy las inscripciones abiertas. Si hay más de uno, el que
+    todavía no es el activo, como en `anio_sugerido`. None si no hay ninguno.
+    """
+    abiertos = [a for a in anios_inscribibles(db)
+                if a.fecha_inicio and a.fecha_fin and estado_inscripcion(a) == "ABIERTA"]
+    return next((a for a in abiertos if not a.activo), abiertos[0] if abiertos else None)
 
 
 def serializar_anio(a: ac.AnioEscolar) -> dict:
@@ -223,26 +236,92 @@ def vista_cobros(db: Session, anio: ac.AnioEscolar) -> list[dict]:
 
 
 def crear_cobros_inscripcion(db: Session, alumno: al_models.Alumno, matricula: en.Matricula,
-                             anio: ac.AnioEscolar) -> list[fi.Pago]:
+                             anio: ac.AnioEscolar, con_matricula: bool = True) -> list[fi.Pago]:
     """Vacante y matrícula del alumno, atadas a su matrícula (así, al pagar la
-    matrícula, las pensiones salen del año correcto)."""
+    matrícula, las pensiones salen del año correcto).
+
+    La matrícula lleva su exoneración, si la tiene; la vacante se cobra igual. `con_matricula=False` si
+    ese cobro ya lo tiene.
+    """
     nuevos = []
+    pct = exoneracion_pago.porcentaje(db, alumno.id_alumno)
     for categoria, tipo in plantillas_inscripcion(db).items():
+        exonera = categoria == "MATRICULA"
+        if exonera and (not con_matricula or exoneracion_pago.es_total(pct)):
+            continue
+        importe = exoneracion_pago.aplicar(tipo.costo, pct if exonera else 0)
         pago = fi.Pago(
             id_alumno=alumno.id_alumno,
             id_usuario=alumno.id_usuario,
             id_matricula=matricula.id_matricula,
             id_tipo_pago=tipo.id_tipo_pago,
             concepto=f"{tipo.nombre} {anio.id_anio_escolar} - {alumno.nombres} {alumno.apellidos}"[:150],
-            monto=tipo.costo,
+            monto=importe,
             mora=0,
-            monto_total=tipo.costo,
+            monto_total=importe,
             estado="PENDIENTE",
             fecha_vencimiento=fecha_vencimiento_cobro(tipo.fecha_vencimiento, anio),
         )
         db.add(pago)
         nuevos.append(pago)
     return nuevos
+
+
+def matricular_nuevo(db: Session, alumno: al_models.Alumno, anio: ac.AnioEscolar) -> en.Matricula:
+    """Matrícula del admitido en ese año, en su grado de ingreso y sin sección
+    (se asigna después en «Asignación de Estudiantes»).
+
+    Si ya tenía una en ese año —un retirado que vuelve a postular— se reutiliza.
+    """
+    if not alumno.id_grado_ingreso:
+        raise ErrorMatricula("El postulante no tiene grado de ingreso. Complétalo en «Editar» y "
+                             "vuelve a admitirlo.", codigo="SIN_GRADO")
+    grado = validar_grado(db, alumno.id_grado_ingreso)
+    matricula = db.query(en.Matricula).filter(
+        en.Matricula.id_alumno == alumno.id_alumno,
+        en.Matricula.id_anio_escolar == anio.id_anio_escolar).first()
+    if matricula:
+        if matricula.id_grado != grado.id_grado:
+            matricula.id_grado = grado.id_grado
+            matricula.id_seccion = None
+        matricula.estado = "MATRICULADO"
+    else:
+        matricula = en.Matricula(
+            id_anio_escolar=anio.id_anio_escolar, id_alumno=alumno.id_alumno,
+            id_grado=grado.id_grado, id_seccion=None,
+            estado="MATRICULADO", tipo_matricula="REGULAR", condicion="NORMAL")
+        db.add(matricula)
+    db.flush()
+    return matricula
+
+
+def inscribir_admitido(db: Session, alumno: al_models.Alumno) -> dict:
+    """Inscribe a quien se acaba de admitir en el año con las inscripciones
+    abiertas, con sus cobros de vacante y matrícula. No hace commit.
+
+    Sin año abierto, sin grado o sin plantillas de cobro lanza ErrorMatricula:
+    el postulante no se admite, para que nadie quede admitido y sin año (al
+    pagar no habría de dónde sacar sus pensiones).
+    """
+    anio = anio_con_inscripcion_abierta(db)
+    if not anio:
+        raise ErrorMatricula(
+            "No hay ningún año académico regular con las inscripciones abiertas, así que no se puede "
+            "admitir. Revisa las fechas de inscripción en Estructura Escolar y vuelve a intentarlo.",
+            codigo="SIN_INSCRIPCION_ABIERTA")
+    matricula = matricular_nuevo(db, alumno, anio)
+    # Solo lo hay si ya estuvo inscrito en ese año (un retirado que vuelve).
+    previo = cobro_matricula_existente(db, alumno.id_alumno, matricula, anio.id_anio_escolar)
+    cobros = crear_cobros_inscripcion(db, alumno, matricula, anio, con_matricula=previo is None)
+    if previo:
+        previo.id_matricula = matricula.id_matricula
+        if previo.estado == "PAGADO":
+            # Ya la pagó: se le reponen las pensiones que se borraron al retirarlo.
+            from app.modules.finance import cargos_anuales
+            db.flush()
+            cargos_anuales.generar_por_pago_seguro(db, previo, "ADMISION")
+    return {"anio": anio.id_anio_escolar, "grado": nombre_grado(matricula.grado or validar_grado(db, matricula.id_grado)),
+            "id_matricula": matricula.id_matricula, "cobros": len(cobros)}
 
 
 def cobro_matricula_existente(db: Session, id_alumno: int, matricula: Optional[en.Matricula],
@@ -270,6 +349,8 @@ def crear_cobro_renovacion(db: Session, alumno: al_models.Alumno, matricula: en.
 
     Atado a la matrícula nueva: al pagarlo se generan las pensiones de ESE año.
     Si ya tenía uno para ese año no se duplica. Devuelve (pago, creado).
+    Exonerado en parte: nace con su descuento. Exonerado del todo: (None, False),
+    y si estaba SIN MATRICULA pasa a ESTUDIANTE.
     Sin plantilla activa de matrícula → ErrorMatricula 409 SIN_PLANTILLA.
     """
     db.flush()  # la matrícula necesita su id
@@ -277,17 +358,28 @@ def crear_cobro_renovacion(db: Session, alumno: al_models.Alumno, matricula: en.
     if existente:
         if existente.id_matricula is None:
             existente.id_matricula = matricula.id_matricula
+        if existente.estado == "PAGADO":
+            # Pagó antes de que se aprobara: entonces no había año del que
+            # sacar las pensiones ni se le pudo pasar a ESTUDIANTE. Ahora sí.
+            from app.modules.finance import cargos_anuales
+            cargos_anuales.generar_por_pago_seguro(db, existente, "RENOVACION")
         return existente, False
+
+    pct = exoneracion_pago.porcentaje(db, alumno.id_alumno)
+    if exoneracion_pago.es_total(pct):
+        exoneracion_pago.activar_si_corresponde(db, alumno.id_alumno)
+        return None, False
     tipo = plantillas_inscripcion(db, ("MATRICULA",))["MATRICULA"]
+    importe = exoneracion_pago.aplicar(tipo.costo, pct)
     pago = fi.Pago(
         id_alumno=alumno.id_alumno,
         id_usuario=alumno.id_usuario,
         id_matricula=matricula.id_matricula,
         id_tipo_pago=tipo.id_tipo_pago,
         concepto=f"{tipo.nombre} {anio.id_anio_escolar} - {alumno.nombres} {alumno.apellidos}"[:150],
-        monto=tipo.costo,
+        monto=importe,
         mora=0,
-        monto_total=tipo.costo,
+        monto_total=importe,
         estado="PENDIENTE",
         fecha_vencimiento=fecha_vencimiento_cobro(tipo.fecha_vencimiento, anio),
     )
@@ -302,13 +394,47 @@ def vista_cobro_renovacion(db: Session, id_alumno: int, anio: ac.AnioEscolar) ->
     if existente:
         return {"nuevo": False, "nombre": existente.concepto, "monto": float(existente.monto_total or 0),
                 "vence": existente.fecha_vencimiento.isoformat() if existente.fecha_vencimiento else None,
-                "estado": existente.estado}
+                "estado": existente.estado, "exoneracion": 0}
+    pct = exoneracion_pago.porcentaje(db, id_alumno)
+    if exoneracion_pago.es_total(pct):
+        return {"nuevo": False, "nombre": f"Matrícula {anio.id_anio_escolar}", "monto": 0.0,
+                "vence": None, "estado": "EXONERADO", "exoneracion": float(pct)}
     tipo = plantillas_inscripcion(db, ("MATRICULA",))["MATRICULA"]
-    return {"nuevo": True, "nombre": f"{tipo.nombre} {anio.id_anio_escolar}", "monto": float(tipo.costo or 0),
-            "vence": fecha_vencimiento_cobro(tipo.fecha_vencimiento, anio).isoformat(), "estado": "PENDIENTE"}
+    return {"nuevo": True, "nombre": f"{tipo.nombre} {anio.id_anio_escolar}",
+            "monto": float(exoneracion_pago.aplicar(tipo.costo, pct)),
+            "vence": fecha_vencimiento_cobro(tipo.fecha_vencimiento, anio).isoformat(), "estado": "PENDIENTE",
+            "exoneracion": float(pct)}
 
 
 # --- Renovación -------------------------------------------------------------
+
+def nombre_grado(grado: Optional[ac.Grado]) -> Optional[str]:
+    """«1ero de Secundaria». El nombre solo no basta: primaria y secundaria
+    tienen los dos un 1ero, un 2do…"""
+    if not grado:
+        return None
+    nivel = (grado.nivel.nombre or "").strip() if grado.nivel else ""
+    return f"{grado.nombre} de {nivel.capitalize()}" if nivel else grado.nombre
+
+
+def grado_destino_de(db: Session, guardado: Optional[str], grado_origen: Optional[ac.Grado],
+                     grado_matricula: Optional[ac.Grado] = None) -> Optional[str]:
+    """El grado destino de una solicitud, con su nivel.
+
+    Las solicitudes antiguas guardaron solo «2do». El nivel sale de la
+    matrícula que se creó al aprobarla o, si aún no la hay, del grado de origen
+    (el mismo si repite, o el siguiente). Si nada cuadra, lo guardado tal cual.
+    """
+    if not guardado or " de " in guardado:
+        return guardado
+    if grado_matricula is not None:
+        return nombre_grado(grado_matricula)
+    if grado_origen is not None:
+        for g in (grado_origen, siguiente_grado(db, grado_origen)):
+            if g is not None and g.nombre == guardado:
+                return nombre_grado(g)
+    return guardado
+
 
 def siguiente_grado(db: Session, grado_actual: ac.Grado) -> Optional[ac.Grado]:
     """El grado al que pasaría el alumno (None si egresa)."""
@@ -354,13 +480,13 @@ def calcular_destino(db: Session, id_alumno: int, mat_origen: Optional[en.Matric
     if not grado:
         return salida
     if salida["repite"]:
-        salida.update(id_grado=grado.id_grado, grado=grado.nombre, condicion="REPITE")
+        salida.update(id_grado=grado.id_grado, grado=nombre_grado(grado), condicion="REPITE")
         return salida
     siguiente = siguiente_grado(db, grado)
     if not siguiente:
         salida["egresa"] = True
         return salida
-    salida.update(id_grado=siguiente.id_grado, grado=siguiente.nombre)
+    salida.update(id_grado=siguiente.id_grado, grado=nombre_grado(siguiente))
     if verano_service.tiene_desaprobados_pendientes(db, id_alumno):
         salida["condicion"] = "CONDICIONADA"
     return salida
@@ -538,7 +664,7 @@ def analizar_renovacion(db: Session, id_alumno: int, id_anio_destino: str,
             condicion = ("CONDICIONADA" if verano_service.tiene_desaprobados_pendientes(db, id_alumno)
                          else "NORMAL")
         if grado_final.id_grado != calc["id_grado"]:
-            avisos.append(f"Elegiste {grado_final.nombre}, distinto del grado calculado "
+            avisos.append(f"Elegiste {nombre_grado(grado_final)}, distinto del grado calculado "
                           f"({calc['grado'] or ('egresa' if calc['egresa'] else 'sin calcular')}).")
     elif calc["id_grado"]:
         grado_final = db.query(ac.Grado).filter(ac.Grado.id_grado == calc["id_grado"]).first()
@@ -607,7 +733,7 @@ def serializar_analisis(a: dict) -> dict:
                    "estado": alumno.estado_ingreso},
         "origen": None if not origen else {
             "id_matricula": origen.id_matricula, "anio": origen.id_anio_escolar,
-            "grado": origen.grado.nombre if origen.grado else None,
+            "grado": nombre_grado(origen.grado),
             "id_grado": origen.id_grado,
             "seccion": origen.seccion.nombre if origen.seccion else None,
             "condicion": origen.condicion,
@@ -615,7 +741,7 @@ def serializar_analisis(a: dict) -> dict:
         "anio_destino": a["destino"].id_anio_escolar,
         "grado_calculado": {"id_grado": calc["id_grado"], "nombre": calc["grado"],
                             "egresa": calc["egresa"], "evaluacion": calc["evaluacion"]},
-        "grado": None if not grado else {"id_grado": grado.id_grado, "nombre": grado.nombre},
+        "grado": None if not grado else {"id_grado": grado.id_grado, "nombre": nombre_grado(grado)},
         "condicion": a["condicion"],
         "seccion": None if not seccion else {"id_seccion": seccion.id_seccion, "nombre": seccion.nombre,
                                              "heredada": a["seccion_heredada"]},
@@ -670,14 +796,14 @@ def renovar(db: Session, id_alumno: int, id_anio_destino: str, id_grado: Optiona
     solicitud = a["solicitud_pendiente"]
     if solicitud:
         solicitud.estado = "APROBADA"
-        solicitud.grado_destino = grado.nombre
+        solicitud.grado_destino = nombre_grado(grado)
         solicitud.respuesta_admin = respuesta + (f" {nota}" if nota else "")
     else:
         solicitud = en.SolicitudMatricula(
             id_alumno=id_alumno,
             id_anio_escolar_origen=origen.id_anio_escolar if origen else None,
             anio_destino=destino.id_anio_escolar,
-            grado_destino=grado.nombre,
+            grado_destino=nombre_grado(grado),
             comentario=nota or "Renovación manual desde el panel",
             estado="APROBADA",
             respuesta_admin=respuesta,
@@ -688,12 +814,14 @@ def renovar(db: Session, id_alumno: int, id_anio_destino: str, id_grado: Optiona
     return {
         "id_matricula": matricula.id_matricula,
         "anio": destino.id_anio_escolar,
-        "grado": grado.nombre,
+        "grado": nombre_grado(grado),
         "seccion": seccion.nombre if seccion else None,
         "condicion": a["condicion"],
         "id_solicitud": solicitud.id_solicitud_matricula,
         "alumno": f"{a['alumno'].nombres} {a['alumno'].apellidos}",
-        "cobro": {"id_pago": cobro.id_pago, "concepto": cobro.concepto,
-                  "monto": float(cobro.monto_total or 0), "nuevo": cobro_nuevo,
-                  "vence": cobro.fecha_vencimiento.isoformat() if cobro.fecha_vencimiento else None},
+        # None: está exonerado del todo y no se le cobra.
+        "cobro": None if cobro is None else {
+            "id_pago": cobro.id_pago, "concepto": cobro.concepto,
+            "monto": float(cobro.monto_total or 0), "nuevo": cobro_nuevo,
+            "vence": cobro.fecha_vencimiento.isoformat() if cobro.fecha_vencimiento else None},
     }

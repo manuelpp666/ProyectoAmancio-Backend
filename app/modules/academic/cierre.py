@@ -7,6 +7,9 @@ QUÉ HACE EL CIERRE (cuando pasa la fecha de fin del año)
   2. Ejecuta la evaluación de fin de año (verano/service.py): estado de cada
      curso, cursos desaprobados, resultado por alumno y correos a los padres.
      En un año de verano, marca como recuperados los cursos aprobados.
+  3. Pasa a SIN MATRICULA a los alumnos que cursaron ese año y aún no tienen
+     pagada la matrícula de otro año regular. Vuelven a ESTUDIANTE al pagarla
+     (finance/cargos_anuales.py).
 
 POR QUÉ HAY UN REGISTRO (tabla `cierre_anio`, SQL 33)
   Si la fecha de fin estaba mal puesta, el año se cierra antes de tiempo y la
@@ -96,6 +99,152 @@ def asegurar_tabla(db: Session) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Alumnos sin matrícula del año siguiente
+# ---------------------------------------------------------------------------
+CLAVE_SIN_MATRICULA = "sin_matricula"
+
+
+def alumnos_por_quedar_sin_matricula(db: Session, anio) -> list[int]:
+    """ESTUDIANTES de `anio` que, al cerrarlo, no tienen matrícula vigente.
+
+    Año regular: se quedan como ESTUDIANTE los que ya tienen PAGADA la
+    matrícula de otro año regular que no ha terminado (renovaron antes del
+    cierre) y los exonerados del todo que ya están inscritos en él. Los demás
+    pasan, también quien renovó y aún no la paga.
+
+    Verano: solo los que se inscribieron al verano y no están matriculados en
+    ningún año regular vigente (los externos). Al resto ya lo decidió el
+    cierre de su año regular.
+    """
+    from datetime import date
+
+    from sqlalchemy import or_
+
+    from app.modules.academic.models import AnioEscolar
+    from app.modules.enrollment.models import Matricula
+    from app.modules.finance.models import Pago, TipoPago
+    from app.modules.users.alumno import estados
+    from app.modules.users.alumno.models import Alumno
+
+    candidatos = {i for (i,) in db.query(Alumno.id_alumno)
+                  .join(Matricula, Matricula.id_alumno == Alumno.id_alumno)
+                  .filter(Matricula.id_anio_escolar == anio.id_anio_escolar,
+                          Alumno.estado_ingreso == estados.ESTUDIANTE).all()}
+    if not candidatos:
+        return []
+
+    vigentes = (
+        db.query(Matricula.id_matricula, Matricula.id_alumno, Matricula.id_anio_escolar)
+        .join(AnioEscolar, AnioEscolar.id_anio_escolar == Matricula.id_anio_escolar)
+        .filter(AnioEscolar.tipo == "REGULAR",
+                AnioEscolar.id_anio_escolar != anio.id_anio_escolar,
+                or_(AnioEscolar.fecha_fin.is_(None), AnioEscolar.fecha_fin >= date.today()),
+                Matricula.estado != "RETIRADO")
+        .all()
+    )
+    vigentes = [m for m in vigentes if m.id_alumno in candidatos]
+    if not vigentes:
+        return sorted(candidatos)
+    if (anio.tipo or "REGULAR").strip().upper() == "VERANO":
+        return sorted(candidatos - {m.id_alumno for m in vigentes})
+
+    # Pagada: el cobro atado a esa matrícula, o uno suelto que nombre ese año.
+    pagos = (
+        db.query(Pago.id_alumno, Pago.id_matricula, Pago.concepto)
+        .join(TipoPago, TipoPago.id_tipo_pago == Pago.id_tipo_pago)
+        .filter(Pago.id_alumno.in_({m.id_alumno for m in vigentes}),
+                Pago.estado == "PAGADO", TipoPago.categoria == "MATRICULA")
+        .all()
+    )
+    atadas = {p.id_matricula for p in pagos if p.id_matricula}
+    sueltas: dict[int, list[str]] = {}
+    for p in pagos:
+        if not p.id_matricula:
+            sueltas.setdefault(p.id_alumno, []).append(p.concepto or "")
+    ya_pagaron = {
+        m.id_alumno for m in vigentes
+        if m.id_matricula in atadas
+        or any(str(m.id_anio_escolar).strip() in c for c in sueltas.get(m.id_alumno, []))
+    }
+    from app.modules.finance import exoneracion_pago
+    exonerados = exoneracion_pago.cubiertos(db, {m.id_alumno for m in vigentes} - ya_pagaron)
+    return sorted(candidatos - ya_pagaron - exonerados)
+
+
+def _cambiar_estado(db: Session, ids: list[int], de: str, a: str) -> int:
+    from app.modules.users.alumno.models import Alumno
+
+    n = 0
+    for i in range(0, len(ids), 1000):
+        n += db.query(Alumno).filter(
+            Alumno.id_alumno.in_(ids[i:i + 1000]), Alumno.estado_ingreso == de
+        ).update({Alumno.estado_ingreso: a}, synchronize_session=False)
+    return n
+
+
+def pasar_a_sin_matricula(db: Session, anio) -> list[int]:
+    """Cambia el estado y devuelve a quiénes. No confirma."""
+    from app.modules.users.alumno import estados
+
+    ids = alumnos_por_quedar_sin_matricula(db, anio)
+    if ids:
+        _cambiar_estado(db, ids, estados.ESTUDIANTE, estados.SIN_MATRICULA)
+    return ids
+
+
+# El cierre que ya estaba hecho cuando llegó esta regla solo se revisa una vez
+# por proceso (no en cada listado de años).
+_cierre_anterior_revisado = False
+
+
+def completar_cierre_anterior(db: Session) -> int:
+    """Aplica SIN MATRICULA al último año regular cerrado ANTES de esta regla.
+
+    Solo si ese año sigue terminado y no hay otro año regular en curso. Se
+    anota en el mismo registro del cierre, así que reabrir el año también lo
+    deshace. No lanza: si falla, se reintenta en la siguiente llamada.
+    """
+    global _cierre_anterior_revisado
+    if _cierre_anterior_revisado:
+        return 0
+    from datetime import date
+
+    from app.modules.academic.models import AnioEscolar
+
+    try:
+        hoy = date.today()
+        en_curso = db.query(AnioEscolar.id_anio_escolar).filter(
+            AnioEscolar.tipo == "REGULAR", AnioEscolar.fecha_inicio <= hoy,
+            AnioEscolar.fecha_fin >= hoy).first()
+        registro = (db.query(CierreAnio)
+                    .filter(CierreAnio.estado == CERRADO, CierreAnio.tipo == "REGULAR")
+                    .order_by(CierreAnio.id_cierre.desc())
+                    .with_for_update().first()) if not en_curso else None
+        ids: list[int] = []
+        if registro is not None:
+            detalle = _leer_detalle(registro)
+            anio = db.get(AnioEscolar, registro.id_anio_escolar)
+            if CLAVE_SIN_MATRICULA not in detalle and anio and anio.fecha_fin and anio.fecha_fin < hoy:
+                ids = pasar_a_sin_matricula(db, anio)
+                detalle[CLAVE_SIN_MATRICULA] = ids
+                registro.detalle = json.dumps(detalle, default=str)
+                logger.info("Cierre de %s: %d alumno(s) pasan a SIN MATRICULA.",
+                            registro.id_anio_escolar, len(ids))
+        db.commit()
+        _cierre_anterior_revisado = True
+        return len(ids)
+    except ProgrammingError:
+        # Sin la tabla cierre_anio no hay ningún cierre anotado que completar.
+        db.rollback()
+        _cierre_anterior_revisado = True
+        return 0
+    except Exception:
+        db.rollback()
+        logger.exception("No se pudo pasar a SIN MATRICULA a los alumnos del último año cerrado.")
+        return 0
+
+
+# ---------------------------------------------------------------------------
 # Cierre
 # ---------------------------------------------------------------------------
 def procesar_cierre(db: Session, anio_id: str, con_correos: bool = True) -> dict:
@@ -181,8 +330,12 @@ def procesar_cierre(db: Session, anio_id: str, con_correos: bool = True) -> dict
             CursoDesaprobado.recuperado.is_(True),
             CursoDesaprobado.id_anio_recuperado == anio_id).all())
 
+    # --- 5. Alumnos sin matrícula del año siguiente ---------------------------
+    sin_matricula = pasar_a_sin_matricula(db, anio)
+
     detalle = {
         "docentes": docentes,
+        CLAVE_SIN_MATRICULA: sin_matricula,
         "evaluaciones_creadas": evaluaciones_creadas,
         "evaluaciones_previas": evaluaciones_previas,
         "desaprobados_creados": sorted(desap_despues - desap_antes),
@@ -199,8 +352,8 @@ def procesar_cierre(db: Session, anio_id: str, con_correos: bool = True) -> dict
     )
     db.add(registro)
     db.commit()
-    logger.info("Año %s cerrado: %d docentes inhabilitados, %d evaluaciones, %d correos.",
-                anio_id, len(docentes), len(eval_despues), len(correos))
+    logger.info("Año %s cerrado: %d docentes inhabilitados, %d evaluaciones, %d alumnos sin matrícula, %d correos.",
+                anio_id, len(docentes), len(eval_despues), len(sin_matricula), len(correos))
     return {"registro": registro, "correos": correos, "docentes": len(docentes)}
 
 
@@ -269,6 +422,7 @@ def resumen(db: Session, registro: CierreAnio) -> dict:
         "id_anio_escolar": registro.id_anio_escolar,
         "fecha_cierre": registro.fecha_cierre.isoformat() if registro.fecha_cierre else None,
         "docentes": len(d.get("docentes", [])),
+        "alumnos": len(d.get(CLAVE_SIN_MATRICULA, [])),
         "evaluaciones": len(d.get("evaluaciones_creadas", [])) + len(d.get("evaluaciones_previas", [])),
         "desaprobados": len(d.get("desaprobados_creados", [])),
         "recuperados": len(d.get("recuperados", [])),
@@ -283,7 +437,7 @@ def revertir(db: Session, registro: CierreAnio, id_usuario: Optional[int]) -> di
     (_, _, _, ResumenNota, _, RolEnum, Usuario, CursoDesaprobado, EvaluacionFinal) = _modelos()
     d = _leer_detalle(registro)
     anio_id = registro.id_anio_escolar
-    hecho = {"docentes": 0, "evaluaciones": 0, "desaprobados": 0, "recuperados": 0, "cursos": 0}
+    hecho = {"docentes": 0, "evaluaciones": 0, "desaprobados": 0, "recuperados": 0, "cursos": 0, "alumnos": 0}
 
     # Docentes: solo los que inhabilitó este cierre y siguen inhabilitados.
     ids = d.get("docentes") or []
@@ -291,6 +445,13 @@ def revertir(db: Session, registro: CierreAnio, id_usuario: Optional[int]) -> di
         hecho["docentes"] = db.query(Usuario).filter(
             Usuario.id_usuario.in_(ids), Usuario.rol == RolEnum.DOCENTE, Usuario.activo.is_(False)
         ).update({Usuario.activo: True}, synchronize_session=False)
+
+    # Alumnos: vuelven a ESTUDIANTE los que siguen SIN MATRICULA. Al que se
+    # retiró después no se le toca.
+    ids_alumnos = d.get(CLAVE_SIN_MATRICULA) or []
+    if ids_alumnos:
+        from app.modules.users.alumno import estados
+        hecho["alumnos"] = _cambiar_estado(db, ids_alumnos, estados.SIN_MATRICULA, estados.ESTUDIANTE)
 
     # Evaluaciones: las nuevas se borran; las que ya existían vuelven a su foto.
     creadas = d.get("evaluaciones_creadas") or []

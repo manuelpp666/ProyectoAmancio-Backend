@@ -13,6 +13,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from . import models, schemas
 from . import ajustes
 from . import cargos_anuales
+from . import exoneracion_pago
 from app.modules.academic import models as academic_models
 from app.modules.users.alumno import models as user_models
 from app.modules.enrollment import models as er_models
@@ -367,7 +368,7 @@ def buscar_alumnos_para_cobro(
     } for a in alumnos]
 
 
-@router.post("/pagos/", response_model=schemas.PagoResponse, status_code=201,
+@router.post("/pagos/", response_model=schemas.PagoGuardadoResponse, status_code=201,
              dependencies=[Depends(requiere_permiso("tramites_finanzas", "recaudacion", "agregar"))])
 def crear_pago(datos: schemas.PagoManualCreate, db: Session = Depends(get_db),
                current_user: dict = Depends(require_roles("ADMIN"))):
@@ -458,6 +459,7 @@ def crear_pago(datos: schemas.PagoManualCreate, db: Session = Depends(get_db),
         estado="PENDIENTE",
         fecha_vencimiento=vencimiento,
     )
+    cobro = None
     try:
         db.add(pago)
         db.flush()
@@ -467,7 +469,7 @@ def crear_pago(datos: schemas.PagoManualCreate, db: Session = Depends(get_db),
                 # Pagado otro día: se guarda a mediodía para que ningún cambio
                 # de zona horaria lo mueva al día anterior.
                 fecha_pago = datetime.combine(datos.fecha_pago, datetime.min.time()).replace(hour=12)
-            _cobrar_en_caja(db, pago, fecha_pago)
+            cobro = _cobrar_en_caja(db, pago, fecha_pago)
         db.commit()
     except HTTPException:
         db.rollback()
@@ -478,8 +480,12 @@ def crear_pago(datos: schemas.PagoManualCreate, db: Session = Depends(get_db),
         raise HTTPException(
             status_code=503,
             detail="No se pudo guardar el cobro y no se registró nada. Inténtalo de nuevo en unos minutos.")
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=f"No se registró el cobro: {e}.")
 
     db.refresh(pago)
+    _anotar_cobro(pago, cobro)
     # Una deuda creada a mano entra en el archivo del BCP como una línea más;
     # queda anotada para poder justificarla cuando se cuadre con el banco. Si
     # nació pagada, el apunte dice que no altera el archivo.
@@ -797,7 +803,7 @@ def confirmar_pago_manual(id_pago: int, db: Session = Depends(get_db), current_u
     antes_manual = ajustes.instantanea(pago)
 
     try:
-        mensaje = _cobrar_en_caja(db, pago)
+        cobro = _cobrar_en_caja(db, pago)
         db.commit()
     except SQLAlchemyError as e:
         db.rollback()
@@ -805,6 +811,9 @@ def confirmar_pago_manual(id_pago: int, db: Session = Depends(get_db), current_u
         raise HTTPException(
             status_code=503,
             detail="No se pudo confirmar el pago; la cuota sigue pendiente. Inténtalo de nuevo en unos minutos.")
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=f"La cuota sigue pendiente: {e}.")
 
     # Cobrado en caja: la cuota deja de viajar al BCP y el archivo de mañana ya
     # no la lleva. Es el cambio manual que más descuadres explica al conciliar.
@@ -813,18 +822,29 @@ def confirmar_pago_manual(id_pago: int, db: Session = Depends(get_db), current_u
         {**antes_manual, "estado": "PAGADO"}, usuario=current_user,
         detalle="Cobrado en caja (MANUAL-CAJA)"))
 
-    return {"message": mensaje}
+    # `aviso`: se cobró, pero falta algo por resolver (p. ej. una matrícula que
+    # no pudo generar sus pensiones). Antes la pantalla decía que todo fue bien.
+    return {"message": cobro["mensaje"], "aviso": cobro["aviso"], "anio_cargos": cobro["anio"]}
 
 
-def _cobrar_en_caja(db: Session, pago: "models.Pago", fecha_pago: Optional[datetime] = None) -> str:
+def _anotar_cobro(pago: "models.Pago", cobro: Optional[dict]) -> None:
+    """Añade a la respuesta del pago lo que arrastró cobrarlo."""
+    if cobro:
+        pago.mensaje = cobro["mensaje"]
+        pago.aviso = cobro["aviso"]
+        pago.anio_cargos = cobro["anio"]
+
+
+def _cobrar_en_caja(db: Session, pago: "models.Pago", fecha_pago: Optional[datetime] = None) -> dict:
     """Marca una cuota como cobrada en caja y lanza lo que eso arrastra.
 
     NO hace commit: lo hace quien la llama, para que la cuota y todo lo que
     genera (pensiones y módulos de una matrícula, la admisión a verano) se
-    guarden juntos o no se guarde nada. La usan «Confirmar pago» y el alta de
-    un cobro que ya llega pagado, así las dos vías hacen exactamente lo mismo.
+    guarden juntos o no se guarde nada. La usan «Confirmar pago», el alta de un
+    cobro que ya llega pagado y «Editar pago» al ponerlo en PAGADO, así las
+    tres vías hacen exactamente lo mismo.
 
-    Devuelve el mensaje para la pantalla.
+    Devuelve {"mensaje", "aviso", "anio"} para la pantalla.
     """
     pago.estado = "PAGADO"
     pago.fecha_pago = fecha_pago or datetime.now()
@@ -851,22 +871,45 @@ def _cobrar_en_caja(db: Session, pago: "models.Pago", fecha_pago: Optional[datet
     except Exception as e:
         print(f"Error procesando pago de verano {pago.id_pago}: {e}")
 
-    if cargos is not None:
-        if not cargos.get("anio"):
-            return "Pago confirmado. No hay un año escolar vigente para generar las pensiones."
-        return f"Pago confirmado y pagos del año {cargos['anio']} generados."
-    return "Pago confirmado."
+    return {
+        "mensaje": " ".join(filter(None, ["Pago confirmado.", cargos_anuales.describir(cargos)])),
+        "aviso": cargos_anuales.es_aviso(cargos),
+        # Solo si creó algo: es el año en el que hay que mirar para verlo.
+        "anio": (cargos or {}).get("anio") if cargos and (cargos["pensiones"] or cargos["modulos"]) else None,
+    }
 
-@router.put("/pagos/{id_pago}", response_model=schemas.PagoResponse, dependencies=[Depends(requiere_permiso("tramites_finanzas", "recaudacion", "editar"))])
+@router.put("/pagos/{id_pago}", response_model=schemas.PagoGuardadoResponse, dependencies=[Depends(requiere_permiso("tramites_finanzas", "recaudacion", "editar"))])
 def editar_pago(id_pago: int, pago_data: schemas.PagoUpdate, db: Session = Depends(get_db), current_user: dict = Depends(require_roles("ADMIN"))):
     pago = db.query(models.Pago).filter(models.Pago.id_pago == id_pago).first()
     if not pago:
         raise HTTPException(status_code=404, detail="Pago no encontrado")
     antes = ajustes.instantanea(pago)
-    for key, value in pago_data.model_dump(exclude_unset=True).items():
-        setattr(pago, key, value)
-    db.commit()
+    # Ponerlo en PAGADO desde aquí es cobrarlo, igual que «Confirmar pago».
+    # Antes solo se cambiaba la palabra: sin fecha de pago, sin pensiones si era
+    # una matrícula y con el alumno todavía ADMITIDO. Los que quedaron así (un
+    # PAGADO sin fecha) se completan al volver a guardarlos.
+    estaba_cobrado = pago.estado == "PAGADO" and pago.fecha_pago is not None
+    cobro = None
+    try:
+        for key, value in pago_data.model_dump(exclude_unset=True).items():
+            setattr(pago, key, value)
+        if pago.estado == "PAGADO" and not estaba_cobrado:
+            cobro = _cobrar_en_caja(db, pago)
+        elif pago.estado == "ANULADO":
+            # Exonerado del todo al que se le anula la matrícula ya creada.
+            exoneracion_pago.activar_si_corresponde(db, pago.id_alumno)
+        db.commit()
+    except SQLAlchemyError as e:
+        db.rollback()
+        print(f"[CAJA][ERROR] Editando pago {id_pago}: {type(e).__name__}: {str(e).splitlines()[0][:160]}")
+        raise HTTPException(
+            status_code=503,
+            detail="No se pudo guardar el pago y no se cambió nada. Inténtalo de nuevo en unos minutos.")
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=f"No se cambió el pago: {e}.")
     db.refresh(pago)
+    _anotar_cobro(pago, cobro)
 
     # Solo se anota si cambió algo que el banco vaya a notar. Retocar el texto
     # del concepto no llena la tabla de ruido.
@@ -886,8 +929,19 @@ def eliminar_pago(id_pago: int, db: Session = Depends(get_db), current_user: dic
     # Antes de borrar: luego el objeto ya no se puede leer y esta es la única
     # constancia que quedará de una deuda que desaparece del archivo del BCP.
     antes = ajustes.instantanea(pago)
-    db.delete(pago)
-    db.commit()
+    id_alumno = pago.id_alumno
+    try:
+        db.delete(pago)
+        # Exonerado del todo al que se le borra la matrícula ya creada.
+        if id_alumno:
+            exoneracion_pago.activar_si_corresponde(db, id_alumno)
+        db.commit()
+    except SQLAlchemyError as e:
+        db.rollback()
+        print(f"[CAJA][ERROR] Eliminando pago {id_pago}: {type(e).__name__}: {str(e).splitlines()[0][:160]}")
+        raise HTTPException(
+            status_code=503,
+            detail="No se pudo eliminar el pago y no se cambió nada. Inténtalo de nuevo en unos minutos.")
     ajustes.anotar(ajustes.apunte(
         "ELIMINACION", antes, {}, usuario=current_user,
         detalle="Cuota eliminada desde el panel"))

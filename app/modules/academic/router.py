@@ -100,6 +100,10 @@ def actualizar_estado_anios(db: Session, background: Optional[BackgroundTasks] =
         except Exception as e:
             print(f"Error en cierre automático del año {anio_id}: {e}")
 
+    # El año que ya estaba cerrado cuando llegó el estado SIN MATRICULA.
+    from . import cierre
+    cierre.completar_cierre_anterior(db)
+
 @router.get("/anios/ultimo", response_model=schemas.AnioEscolarResponse)
 def obtener_ultimo_anio_creado(db: Session = Depends(get_db),
     current_user: dict = Depends(get_current_user) ):

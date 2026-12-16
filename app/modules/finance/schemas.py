@@ -232,6 +232,25 @@ class PagoUpdate(BaseModel):
     fecha_vencimiento: Optional[date] = None
     estado: Optional[str] = None
 
+    @field_validator("estado")
+    @classmethod
+    def estado_conocido(cls, v):
+        if v is None:
+            return v
+        limpio = v.strip().upper()
+        if limpio not in ("PENDIENTE", "VENCIDO", "PAGADO", "ANULADO"):
+            raise ValueError("El estado del pago no es válido")
+        return limpio
+
+
+class PagoGuardadoResponse(PagoResponse):
+    """El pago creado o editado, con lo que arrastró cobrarlo (p. ej. las
+    pensiones de una matrícula). `aviso`: hay algo que resolver a mano."""
+    mensaje: Optional[str] = None
+    aviso: bool = False
+    anio_cargos: Optional[str] = None
+
+
 class TipoPagoCreate(TipoPagoBase):
     pass
 

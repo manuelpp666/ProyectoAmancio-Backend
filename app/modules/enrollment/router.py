@@ -1,9 +1,8 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session, joinedload
-from sqlalchemy import or_, and_
+from sqlalchemy import or_
 from typing import List, Optional
 from datetime import date
-from decimal import Decimal
 from app.db.database import get_db
 from app.core.util.security import require_roles
 from app.core.util.permisos import requiere_permiso
@@ -20,7 +19,7 @@ from app.core.util.permisos import exigir_permiso, tiene_permiso
 from sqlalchemy.exc import SQLAlchemyError
 from pydantic import BaseModel, Field
 import logging
-from . import servicio_matricula
+from . import servicio_matricula, deuda_renovacion
 from .servicio_matricula import ErrorMatricula
 
 logger = logging.getLogger("matricula")
@@ -203,37 +202,25 @@ def _info_renovacion(db: Session, id_usuario: int, bloquear: bool = False):
     fecha_inicio_insc = destino.inicio_inscripcion if destino else None
     fecha_fin_insc = destino.fin_inscripcion if destino else None
 
-    # --- ESTAR AL DÍA EN LOS PAGOS ---
-    pagos_vencidos = db.query(finance_models.Pago).filter(
-        finance_models.Pago.id_alumno == alumno.id_alumno,
-        or_(
-            finance_models.Pago.estado == "VENCIDO",
-            and_(
-                finance_models.Pago.estado == "PENDIENTE",
-                finance_models.Pago.fecha_vencimiento != None,  # noqa: E711
-                finance_models.Pago.fecha_vencimiento < hoy,
-            ),
-        ),
-    ).order_by(finance_models.Pago.fecha_vencimiento.asc()).all()
-
-    deuda_vencida = sum((p.monto_total or Decimal("0")) for p in pagos_vencidos)
-    al_dia = len(pagos_vencidos) == 0
-
-    detalle_deuda = [
-        {
-            "id_pago": p.id_pago,
-            "concepto": p.concepto,
-            "monto": float(p.monto_total or 0),
-            "fecha_vencimiento": p.fecha_vencimiento.isoformat() if p.fecha_vencimiento else None,
-        }
-        for p in pagos_vencidos
-    ]
+    # --- TENER PAGADO TODO EL AÑO (hasta diciembre, aunque no haya vencido) ---
+    # Si no se puede revisar no se da por pagado: se corta aquí y la página
+    # enseña el error con «Reintentar».
+    id_alumno = alumno.id_alumno
+    try:
+        pagos = deuda_renovacion.revisar_uno(db, id_alumno, sit["anio_origen"])
+    except SQLAlchemyError as e:
+        db.rollback()
+        logger.error("No se pudieron revisar los pagos del alumno %s para renovar: %s",
+                     id_alumno, str(e).splitlines()[0][:200])
+        raise HTTPException(status_code=503,
+                            detail="No se pudieron revisar tus pagos en este momento. Inténtalo de nuevo en unos minutos.")
 
     return {
         "alumno": alumno,
         "anio_origen": sit["anio_origen"],
         "matricula": origen,
         "matricula_actual": sit["matricula_actual"],
+        "matricula_destino": sit["matricula_destino"],
         "anio_destino": anio_destino,
         "grado_destino": grado_destino,
         "egresa": egresa,
@@ -246,15 +233,16 @@ def _info_renovacion(db: Session, id_usuario: int, bloquear: bool = False):
         "inscripciones_abiertas": inscripciones_abiertas,
         "inscripcion_inicio": fecha_inicio_insc.isoformat() if fecha_inicio_insc else None,
         "inscripcion_fin": fecha_fin_insc.isoformat() if fecha_fin_insc else None,
-        "al_dia": al_dia,
-        "deuda_vencida": float(deuda_vencida),
-        "pagos_vencidos": detalle_deuda,
+        "al_dia": pagos["cantidad_vencida"] == 0,
+        "deuda_vencida": pagos["total_vencido"],
+        "pagos_vencidos": [c for c in pagos["cargos"] if c["vencido"]],
+        "pagos": pagos,
         "requiere_reincorporacion": requiere_reincorporacion,
         "motivo_reincorporacion": sit["motivo_reincorporacion"],
         "puede_solicitar": (
             bool(origen) and bool(destino) and bool(grado_destino) and not egresa
             and not ya_matriculado_destino and not solicitud_en_curso
-            and inscripciones_abiertas and al_dia and not requiere_reincorporacion
+            and inscripciones_abiertas and pagos["completo"] and not requiere_reincorporacion
         )
     }
 
@@ -268,7 +256,27 @@ def obtener_info_renovacion(id_usuario: int, db: Session = Depends(get_db), curr
     alumno = info["alumno"]
     matricula = info["matricula_actual"]
 
+    # Ya inscrito para el año que viene: ¿le falta pagar esa matrícula? Hasta
+    # que la pague no es ESTUDIANTE de ese año ni tiene sus pensiones.
+    por_pagar = None
+    if info["matricula_destino"]:
+        try:
+            cobro = servicio_matricula.cobro_matricula_existente(
+                db, alumno.id_alumno, info["matricula_destino"], info["anio_destino"])
+        except SQLAlchemyError as e:
+            logger.error("No se pudo leer el cobro de matrícula del alumno %s: %s",
+                         alumno.id_alumno, str(e).splitlines()[0][:200])
+            cobro = None
+        if cobro and cobro.estado in ("PENDIENTE", "VENCIDO"):
+            por_pagar = {
+                "concepto": cobro.concepto,
+                "monto": float(cobro.monto_total or 0),
+                "fecha_vencimiento": cobro.fecha_vencimiento.isoformat() if cobro.fecha_vencimiento else None,
+                "vencido": cobro.estado == "VENCIDO" or bool(cobro.fecha_vencimiento and cobro.fecha_vencimiento < date.today()),
+            }
+
     return {
+        "matricula_por_pagar": por_pagar,
         "alumno": {
             "id_alumno": alumno.id_alumno,
             "nombres": alumno.nombres,
@@ -278,7 +286,7 @@ def obtener_info_renovacion(id_usuario: int, db: Session = Depends(get_db), curr
         "matricula_actual": {
             "id_matricula": matricula.id_matricula,
             "anio": matricula.id_anio_escolar,
-            "grado": matricula.grado.nombre if matricula.grado else None,
+            "grado": servicio_matricula.nombre_grado(matricula.grado),
             "seccion": matricula.seccion.nombre if matricula.seccion else "Por asignar",
             "estado": matricula.estado,
             "tipo": matricula.tipo_matricula
@@ -296,7 +304,12 @@ def obtener_info_renovacion(id_usuario: int, db: Session = Depends(get_db), curr
         "inscripciones_abiertas": info["inscripciones_abiertas"],
         "inscripcion_inicio": info["inscripcion_inicio"],
         "inscripcion_fin": info["inscripcion_fin"],
-        # Estado de cuenta: la renovación exige no tener cargos vencidos
+        # Estado de cuenta: la renovación exige tener pagado todo el año que
+        # cursa (pagos_completos). al_dia/pagos_vencidos son solo lo vencido.
+        "anio_pagos": info["pagos"]["anio"],
+        "pagos_completos": info["pagos"]["completo"],
+        "pagos_pendientes": info["pagos"]["cargos"],
+        "total_pendiente": info["pagos"]["total"],
         "al_dia": info["al_dia"],
         "deuda_vencida": info["deuda_vencida"],
         "pagos_vencidos": info["pagos_vencidos"],
@@ -336,15 +349,8 @@ def solicitar_renovacion(data: schemas.SolicitudMatriculaCreate, db: Session = D
             raise HTTPException(status_code=400, detail="El periodo de inscripciones para el próximo año ya cerró")
         else:
             raise HTTPException(status_code=400, detail="Las inscripciones del próximo año aún no han sido habilitadas por el colegio")
-    if not info["al_dia"]:
-        cantidad = len(info["pagos_vencidos"])
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"Tienes {cantidad} pago(s) vencido(s) por S/ {info['deuda_vencida']:.2f}. "
-                "Debes regularizar tu deuda antes de renovar la matrícula."
-            ),
-        )
+    if not info["pagos"]["completo"]:
+        raise HTTPException(status_code=400, detail=deuda_renovacion.mensaje_alumno(info["pagos"]))
     if not info["puede_solicitar"]:
         raise HTTPException(status_code=400, detail="No es posible registrar tu solicitud de renovación en este momento")
 
@@ -392,6 +398,16 @@ def listar_solicitudes_renovacion(
 
     solicitudes = query.order_by(models.SolicitudMatricula.fecha_solicitud.desc()).all()
 
+    # Grado con el que quedó matriculado cada uno en su año destino: de ahí sale
+    # el nivel (primaria o secundaria) de las solicitudes ya aprobadas.
+    matriculas_destino = {}
+    if solicitudes:
+        matriculas_destino = {
+            (m.id_alumno, m.id_anio_escolar): m.grado for m in
+            db.query(models.Matricula).options(joinedload(models.Matricula.grado)).filter(
+                models.Matricula.id_alumno.in_({s.id_alumno for s in solicitudes}),
+                models.Matricula.id_anio_escolar.in_({s.anio_destino for s in solicitudes})).all()}
+
     resultado = []
     for s in solicitudes:
         alumno = s.alumno
@@ -405,7 +421,7 @@ def listar_solicitudes_renovacion(
                 models.Matricula.id_anio_escolar == s.id_anio_escolar_origen
             ).first()
             if mat_origen and mat_origen.grado:
-                grado_actual = mat_origen.grado.nombre
+                grado_actual = mat_origen.grado
 
         resultado.append({
             "id_solicitud_matricula": s.id_solicitud_matricula,
@@ -414,13 +430,39 @@ def listar_solicitudes_renovacion(
             "alumno_dni": alumno.dni if alumno else None,
             "anio_origen": s.id_anio_escolar_origen,
             "anio_destino": s.anio_destino,
-            "grado_actual": grado_actual,
-            "grado_destino": s.grado_destino,
+            "grado_actual": servicio_matricula.nombre_grado(grado_actual),
+            "grado_destino": servicio_matricula.grado_destino_de(
+                db, s.grado_destino, grado_actual,
+                matriculas_destino.get((s.id_alumno, s.anio_destino)) if s.estado == "APROBADA" else None),
             "comentario": s.comentario,
             "estado": s.estado,
             "respuesta_admin": s.respuesta_admin,
-            "fecha_solicitud": s.fecha_solicitud.isoformat() if s.fecha_solicitud else None
+            "fecha_solicitud": s.fecha_solicitud.isoformat() if s.fecha_solicitud else None,
+            "pagos": None,
         })
+
+    # Lo que le falta pagar a cada alumno, solo en las que están por decidir.
+    # Si falla, la lista se enseña igual y la pantalla avisa de que no se sabe.
+    pendientes = [f for f in resultado if f["estado"] == "PENDIENTE"]
+    if pendientes:
+        try:
+            anios = {a.id_anio_escolar: a for a in db.query(academic_models.AnioEscolar).all()}
+            # Por año de origen: un alumno podría tener dos solicitudes abiertas
+            # de años distintos.
+            por_origen = {}
+            for f in pendientes:
+                por_origen.setdefault(f["anio_origen"], []).append(f)
+            for origen, filas in por_origen.items():
+                revisados = deuda_renovacion.revisar(
+                    db, {f["id_alumno"]: anios.get(origen) for f in filas})
+                for f in filas:
+                    f["pagos"] = revisados[f["id_alumno"]]
+        except SQLAlchemyError as e:
+            db.rollback()
+            logger.error("No se pudieron revisar los pagos de las solicitudes de renovación: %s",
+                         str(e).splitlines()[0][:200])
+            for f in pendientes:
+                f["pagos"] = {"error": True}
     return resultado
 
 
@@ -506,6 +548,31 @@ def decidir_solicitud_renovacion(
                 detail="No se pudo determinar el grado destino del alumno."
             )
 
+        # Pagos del año de origen: pudo enviar la solicitud antes de esta regla,
+        # o habérsele creado un cargo después. Se puede aprobar igual, pero
+        # sabiéndolo (como en la renovación manual).
+        anio_origen_obj = db.query(academic_models.AnioEscolar).filter(
+            academic_models.AnioEscolar.id_anio_escolar == solicitud.id_anio_escolar_origen
+        ).first() if solicitud.id_anio_escolar_origen else None
+        try:
+            pagos = deuda_renovacion.revisar_uno(db, solicitud.id_alumno, anio_origen_obj)
+        except SQLAlchemyError as e:
+            db.rollback()
+            logger.error("No se pudieron revisar los pagos al aprobar la renovación %s: %s",
+                         id_solicitud, str(e).splitlines()[0][:200])
+            raise HTTPException(status_code=503,
+                                detail="No se pudieron revisar los pagos del alumno. No se cambió nada; inténtalo de nuevo.")
+        if not pagos["completo"]:
+            if not decision.confirmar_deuda:
+                db.rollback()
+                raise HTTPException(status_code=409, detail={
+                    "codigo": "DEUDA_POR_CONFIRMAR",
+                    "mensaje": deuda_renovacion.mensaje_admin(pagos),
+                    "pagos": pagos,
+                })
+            logger.info("Renovación %s aprobada por el usuario %s con %s pago(s) sin cancelar (S/ %.2f)",
+                        id_solicitud, current_user.get("id"), pagos["cantidad"], pagos["total"])
+
         # Se le intenta dar el aula del mismo color en su grado nuevo. Si no
         # existe o está llena, queda en None y la asigna un administrador desde
         # 'Asignar Estudiante', igual que antes.
@@ -529,10 +596,23 @@ def decidir_solicitud_renovacion(
         alumno_sol = db.query(alumno_models.Alumno).filter(
             alumno_models.Alumno.id_alumno == solicitud.id_alumno).first()
         try:
-            servicio_matricula.crear_cobro_renovacion(db, alumno_sol, nueva_matricula, anio_destino_obj)
+            cobro, _ = servicio_matricula.crear_cobro_renovacion(db, alumno_sol, nueva_matricula, anio_destino_obj)
         except ErrorMatricula as e:
             db.rollback()
             raise HTTPException(status_code=e.status, detail=e.mensaje)
+        except SQLAlchemyError as e:
+            db.rollback()
+            logger.error("No se pudo crear el cobro al aprobar la renovación %s: %s",
+                         id_solicitud, str(e).splitlines()[0][:200])
+            raise HTTPException(status_code=503,
+                                detail="No se pudo guardar la aprobación. No se cambió nada; inténtalo de nuevo.")
+        mensaje = ("Solicitud aprobada y matrícula registrada. Está exonerado de pagos: no se le generó cobro."
+                   if cobro is None else
+                   "Solicitud aprobada y matrícula registrada. Ya tenía pagada la matrícula de ese año."
+                   if cobro.estado == "PAGADO" else
+                   "Solicitud aprobada, matrícula registrada y cobro de matrícula generado")
+    else:
+        mensaje = "Solicitud aprobada (ya tenía matrícula en ese año)"
 
     solicitud.estado = "APROBADA"
     solicitud.respuesta_admin = decision.respuesta_admin or "Renovación aprobada. Tu matrícula para el próximo año fue registrada."
@@ -544,9 +624,7 @@ def decidir_solicitud_renovacion(
         raise HTTPException(status_code=503,
                             detail="No se pudo guardar la aprobación. No se cambió nada; inténtalo de nuevo.")
     db.refresh(solicitud)
-    return {"mensaje": ("Solicitud aprobada, matrícula registrada y cobro de matrícula generado"
-                        if not ya_existe else "Solicitud aprobada (ya tenía matrícula en ese año)"),
-            "estado": solicitud.estado}
+    return {"mensaje": mensaje, "estado": solicitud.estado}
 
 
 # --- EXONERACIONES ---
@@ -567,7 +645,7 @@ def listar_no_renovados(
     current_user: dict = Depends(get_current_user)
 ):
     """
-    Lista los alumnos (aún ESTUDIANTE) que no se matricularon en el año regular
+    Lista los alumnos (ESTUDIANTE o SIN MATRICULA) que no se matricularon en el año regular
     siguiente al suyo (excluye a los que egresan).
 
     Los años se buscan por tipo y fechas, no por «año activo ± 1»: el código del
@@ -633,7 +711,7 @@ def listar_no_renovados(
             "alumnos": []
         }
 
-    # 1. Matrículas del año origen de alumnos que siguen como ESTUDIANTE
+    # 1. Matrículas del año origen de alumnos que siguen en el colegio
     matriculas_origen = (
         db.query(models.Matricula)
         .options(
@@ -644,7 +722,7 @@ def listar_no_renovados(
         .join(alumno_models.Alumno, alumno_models.Alumno.id_alumno == models.Matricula.id_alumno)
         .filter(
             models.Matricula.id_anio_escolar == origen.id_anio_escolar,
-            alumno_models.Alumno.estado_ingreso == "ESTUDIANTE"
+            alumno_models.Alumno.estado_ingreso.in_(("ESTUDIANTE", "SIN MATRICULA"))
         )
         .all()
     )
@@ -800,11 +878,14 @@ def opciones_inscripcion(
     """Años en los que se puede inscribir, el sugerido, y —si se indica año y
     grado— sus secciones con cupo y los cobros que se generarían."""
     _exigir_alguno(db, current_user, ("gestion_estudiantes", "estudiantes"),
-                   ("gestion_estudiantes", "renovaciones"))
+                   ("gestion_estudiantes", "renovaciones"), ("gestion_estudiantes", "postulantes"))
     anios = servicio_matricula.anios_inscribibles(db)
+    abierto = servicio_matricula.anio_con_inscripcion_abierta(db)
     salida = {
         "anios": [servicio_matricula.serializar_anio(a) for a in anios],
         "anio_sugerido": servicio_matricula.anio_sugerido(anios),
+        # En el que se inscribe a los postulantes al admitirlos (None: ninguno abierto)
+        "anio_admision": abierto.id_anio_escolar if abierto else None,
         "secciones": [],
         "cobros": [],
         "aviso_cobros": None,
@@ -889,7 +970,8 @@ def renovar_matricula_manual(
         "mensaje": (f"{resultado['alumno']} quedó matriculado en {resultado['anio']}, "
                     f"{resultado['grado']}" + (f" «{resultado['seccion']}»" if resultado["seccion"] else
                                                 " (sin sección)") + ". "
-                    + ("Se generó su cobro de matrícula." if resultado["cobro"]["nuevo"]
+                    + ("Está exonerado de pagos: no se le generó cobro." if not resultado["cobro"]
+                       else "Se generó su cobro de matrícula." if resultado["cobro"]["nuevo"]
                        else "Ya tenía su cobro de matrícula de ese año; no se duplicó.")),
         **resultado,
     }

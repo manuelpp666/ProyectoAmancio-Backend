@@ -2,7 +2,7 @@ from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import or_, case
 from datetime import datetime, date, timedelta
 import calendar
-from . import models
+from . import exoneracion_pago, models
 from app.modules.academic import models as academic_models
 from app.modules.enrollment import models as enrollment_models
 from app.modules.users.alumno import models as user_models
@@ -56,6 +56,12 @@ class FinanceService:
                     "JULIO", "AGOSTO", "SEPTIEMBRE", "OCTUBRE", "NOVIEMBRE", "DICIEMBRE"][mes]
         concepto = f"PENSION {nombre_mes} {anio}"
 
+        # Exonerado del todo: no se le cobra. En parte: con su descuento.
+        pct = exoneracion_pago.porcentaje(db, id_alumno)
+        if exoneracion_pago.es_total(pct):
+            return
+        importe = exoneracion_pago.aplicar(tramite.costo, pct)
+
         # Verificamos si ya existe para no duplicar deudas
         existe = db.query(models.Pago).filter(
             models.Pago.id_alumno == id_alumno,
@@ -72,8 +78,8 @@ class FinanceService:
                 id_alumno=id_alumno,
                 id_matricula=id_matricula,
                 concepto=concepto,
-                monto=tramite.costo,
-                monto_total=tramite.costo,
+                monto=importe,
+                monto_total=importe,
                 estado="PENDIENTE",
                 fecha_vencimiento=date(anio, mes, ultimo_dia),
                 mora=0

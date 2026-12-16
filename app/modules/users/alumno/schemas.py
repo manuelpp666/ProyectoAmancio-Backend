@@ -2,6 +2,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing import List, Optional
 from urllib.parse import urlparse
 from datetime import date
+from decimal import Decimal
 from app.core.util.utils import DniStr # Importante
 from app.modules.users.familiar.schemas import FamiliarAlumnoCreate
 
@@ -115,7 +116,15 @@ class AlumnoUpdate(AlumnoBase):
 class GradoEnAlumno(BaseModel):
     id_grado: int
     nombre: str
+    # «PRIMARIA» / «SECUNDARIA»: los dos niveles tienen un 1ero, un 2do…
+    nivel: Optional[str] = None
     model_config = ConfigDict(from_attributes=True)
+
+    @field_validator("nivel", mode="before")
+    @classmethod
+    def nombre_del_nivel(cls, v):
+        """Del modelo llega el objeto Nivel; aquí solo interesa su nombre."""
+        return v if v is None or isinstance(v, str) else getattr(v, "nombre", None)
 
 # 2c. Alta desde el panel del administrador: alumno y apoderado en una sola operación
 class InscripcionNueva(BaseModel):
@@ -130,6 +139,17 @@ class AlumnoConFamiliarCreate(BaseModel):
     # Opcional para no romper a quien llame sin ella (se registra como antes,
     # sin matrícula). El panel la manda siempre.
     inscripcion: Optional[InscripcionNueva] = None
+
+
+class ExoneracionPagoEntrada(BaseModel):
+    """0 quita la exoneración; 100 es exoneración total."""
+    porcentaje: Decimal = Field(..., ge=0, le=100, decimal_places=2)
+    motivo: Optional[str] = Field(None, max_length=300)
+
+    @field_validator("motivo")
+    @classmethod
+    def limpiar_motivo(cls, v):
+        return " ".join(v.split()) or None if v else None
 
 
 class ReincorporarAlumnoRequest(BaseModel):
@@ -156,4 +176,12 @@ class AlumnoResponse(AlumnoBase):
     # Cobros de VACANTE / MATRÍCULA que el alumno aún no paga. Solo lo rellena
     # el listado de Gestión de Estudiantes; en el resto de respuestas va vacío.
     cobros_ingreso_pendientes: List[CobroIngresoPendiente] = []
+    # También solo en el listado: % de exoneración de pagos y, para los SIN
+    # MATRICULA, el año en el que ya están inscritos.
+    exoneracion_pago: float = 0
+    anio_inscrito: Optional[str] = None
+    # También solo en el listado: grado y año de su matrícula más reciente. El
+    # de ingreso no cambia al renovar; si no hay matrícula, vale el de ingreso.
+    grado_actual: Optional[GradoEnAlumno] = None
+    anio_grado_actual: Optional[str] = None
     model_config = ConfigDict(from_attributes=True)

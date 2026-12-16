@@ -18,7 +18,15 @@ enteraba. Ahora todas esas vías llaman a este módulo.
          matriculado y que todavía no haya terminado.
       4. Si no hay ninguno: el año activo, como antes.
     En 1-3 solo valen años REGULARES que no hayan terminado: generar las
-    pensiones de un año ya cerrado las dejaría todas vencidas de golpe.
+    pensiones de un año ya cerrado las dejaría todas vencidas de golpe. Y si
+    la cuota es de un año terminado (una matrícula de 2026 pagada tarde), o de
+    uno en el que el alumno aún no está inscrito, no se pasa al siguiente
+    criterio: no se genera nada y se dice por qué. Antes se le cargaban las
+    pensiones de otro año.
+
+ALUMNOS EXONERADOS (finance/exoneracion_pago.py)
+    Con el 100 % no se crea nada; con un porcentaje menor, las pensiones y los
+    módulos nacen ya con el descuento.
 
     Los pagos de una inscripción de VERANO no generan nada aquí (de eso se
     encarga verano_service.procesar_pago_verano).
@@ -46,7 +54,7 @@ from sqlalchemy.orm import Session
 
 from app.modules.academic import models as academic_models
 from app.modules.enrollment import models as enrollment_models
-from app.modules.finance import models
+from app.modules.finance import exoneracion_pago, models
 
 logger = logging.getLogger("cargos_anuales")
 
@@ -73,8 +81,25 @@ def _es_de_verano(db: Session, pago: "models.Pago", tipo: "models.TipoPago") -> 
         return False
 
 
+# Por qué una matrícula pagada no genera pensiones
+ANIO_TERMINADO = "ANIO_TERMINADO"
+NO_INSCRITO = "NO_INSCRITO"
+
+
+def _nombra(anio, texto: str) -> bool:
+    """¿El «2028» de un concepto se refiere a este año escolar?"""
+    return (str(anio.id_anio_escolar).strip().startswith(texto)
+            or bool(anio.fecha_inicio and anio.fecha_inicio.year == int(texto)))
+
+
 def anio_para_cargos(db: Session, pago: "models.Pago") -> tuple[Optional[academic_models.AnioEscolar], Optional[int]]:
     """(año escolar, id_matricula) al que pertenecen las pensiones de esta matrícula."""
+    anio, id_matricula, _ = _resolver_anio(db, pago)
+    return anio, id_matricula
+
+
+def _resolver_anio(db: Session, pago: "models.Pago") -> tuple[Optional[academic_models.AnioEscolar], Optional[int], Optional[str]]:
+    """(año escolar, id_matricula, motivo). El motivo solo viene si no hay año."""
     hoy = date.today()
     Anio = academic_models.AnioEscolar
     Mat = enrollment_models.Matricula
@@ -83,8 +108,10 @@ def anio_para_cargos(db: Session, pago: "models.Pago") -> tuple[Optional[academi
     if pago.id_matricula:
         fila = db.query(Mat, Anio).join(Anio, Anio.id_anio_escolar == Mat.id_anio_escolar).filter(
             Mat.id_matricula == pago.id_matricula).first()
-        if fila and _es_regular(fila[1]) and _vigente(fila[1], hoy):
-            return fila[1], fila[0].id_matricula
+        if fila and _es_regular(fila[1]):
+            if _vigente(fila[1], hoy):
+                return fila[1], fila[0].id_matricula, None
+            return None, None, ANIO_TERMINADO
 
     # Matrículas del alumno en años regulares que no han terminado
     candidatas = [
@@ -96,30 +123,40 @@ def anio_para_cargos(db: Session, pago: "models.Pago") -> tuple[Optional[academi
     ]
 
     # 2. El año que nombra el concepto, si el alumno está matriculado en él
-    for anio_texto in re.findall(r"\b(20\d{2})\b", pago.concepto or ""):
+    nombrados = re.findall(r"\b(20\d{2})\b", pago.concepto or "")
+    for anio_texto in nombrados:
         for m, a in candidatas:
-            if str(a.id_anio_escolar).strip() == anio_texto:
-                return a, m.id_matricula
+            if _nombra(a, anio_texto):
+                return a, m.id_matricula, None
+    # El concepto dice un año y no es ninguno de los suyos: o ya terminó, o
+    # todavía no está inscrito en él. No se le cargan las pensiones de otro.
+    if nombrados:
+        regulares = [a for a in db.query(Anio).filter(Anio.tipo == "REGULAR").all()
+                     if any(_nombra(a, t) for t in nombrados)]
+        if any(_vigente(a, hoy) for a in regulares):
+            return None, None, NO_INSCRITO
+        if regulares or all(int(t) < hoy.year for t in nombrados):
+            return None, None, ANIO_TERMINADO
 
     # 3. El más reciente
     if candidatas:
         m, a = candidatas[0]
-        return a, m.id_matricula
+        return a, m.id_matricula, None
 
-    # 4. El año activo (lo de siempre)
+    # 4. El año regular activo. Nunca el de verano: entre un año y otro es el
+    # único activo, y sus meses no llevan pensión regular.
     activo = db.query(Anio).filter(Anio.activo == True, Anio.tipo == "REGULAR").first()  # noqa: E712
-    if not activo:
-        activo = db.query(Anio).filter(Anio.activo == True).first()  # noqa: E712
     if not activo or not activo.fecha_inicio or not activo.fecha_fin:
-        return None, None
+        return None, None, NO_INSCRITO
     mat = db.query(Mat).filter(Mat.id_alumno == pago.id_alumno,
                                Mat.id_anio_escolar == activo.id_anio_escolar).first()
-    return activo, (mat.id_matricula if mat else None)
+    return activo, (mat.id_matricula if mat else None), None
 
 
 def generar_cargos_del_anio(db: Session, id_alumno: int, anio: academic_models.AnioEscolar,
                             id_matricula: Optional[int] = None) -> dict:
-    """Crea las pensiones y módulos de `anio` que el alumno todavía no tenga."""
+    """Crea las pensiones y módulos de `anio` que el alumno todavía no tenga,
+    con su descuento si está exonerado en parte (y ninguno si lo está del todo)."""
     if not anio.fecha_inicio or not anio.fecha_fin:
         raise ValueError(f"El año {anio.id_anio_escolar} no tiene fechas de inicio y fin")
 
@@ -128,7 +165,12 @@ def generar_cargos_del_anio(db: Session, id_alumno: int, anio: academic_models.A
     # que verse en las comprobaciones de «ya existe»: la sesión no hace autoflush.
     db.flush()
 
-    creadas = {"pensiones": 0, "modulos": 0}
+    pct = exoneracion_pago.porcentaje(db, id_alumno)
+    # sin_plantilla: no hay ninguna pensión activa (y bien configurada) en
+    # Tipos de Pagos, así que no se pudo crear ninguna. Hay que avisarlo.
+    creadas = {"pensiones": 0, "modulos": 0, "sin_plantilla": True, "exoneracion": float(pct)}
+    if exoneracion_pago.es_total(pct):
+        return {**creadas, "sin_plantilla": False}
     # Lo añadido en esta misma llamada todavía no está en la base (la sesión
     # no hace autoflush): sin esto, dos plantillas de pensión activas
     # duplicarían cada mes.
@@ -146,6 +188,8 @@ def generar_cargos_del_anio(db: Session, id_alumno: int, anio: academic_models.A
             logger.warning("La plantilla de pensión %s tiene una fecha de vencimiento inválida (%r)",
                            plantilla.id_tipo_pago, plantilla.fecha_vencimiento)
             continue
+        creadas["sin_plantilla"] = False
+        importe = exoneracion_pago.aplicar(plantilla.costo, pct)
 
         fecha_iter = anio.fecha_inicio.replace(day=1)
         fin = anio.fecha_fin.replace(day=1)
@@ -165,9 +209,9 @@ def generar_cargos_del_anio(db: Session, id_alumno: int, anio: academic_models.A
                     id_matricula=id_matricula,
                     id_tipo_pago=plantilla.id_tipo_pago,
                     concepto=concepto,
-                    monto=plantilla.costo,
+                    monto=importe,
                     mora=0,
-                    monto_total=plantilla.costo,
+                    monto_total=importe,
                     estado="PENDIENTE",
                     fecha_vencimiento=date(a, mes, min(dia_venc, ultimo_dia)),
                 ))
@@ -197,14 +241,15 @@ def generar_cargos_del_anio(db: Session, id_alumno: int, anio: academic_models.A
             extract("year", models.Pago.fecha_vencimiento) == anio_venc,
         ).first()
         if not existe:
+            importe = exoneracion_pago.aplicar(plantilla.costo, pct)
             db.add(models.Pago(
                 id_alumno=id_alumno,
                 id_matricula=id_matricula,
                 id_tipo_pago=plantilla.id_tipo_pago,
                 concepto=plantilla.nombre,
-                monto=plantilla.costo,
+                monto=importe,
                 mora=0,
-                monto_total=plantilla.costo,
+                monto_total=importe,
                 estado="PENDIENTE",
                 fecha_vencimiento=fecha_venc,
             ))
@@ -225,6 +270,65 @@ def _tipo_matricula_regular(db: Session, pago) -> Optional["models.TipoPago"]:
 
 
 CATEGORIAS_INGRESO = ("VACANTE", "MATRICULA")
+
+
+def inscribir_si_falta(db: Session, pago) -> Optional[str]:
+    """Inscribe, al pagar su matrícula, al alumno nuevo que no lo está.
+
+    Desde diciembre de 2026 al postulante se le inscribe al admitirlo. Esto es
+    para los admitidos antes: pagaban y no se les creaba ninguna pensión. Solo
+    vale para quien nunca tuvo matrícula, y en el año con las inscripciones
+    abiertas; si el concepto del pago nombra otro año, no se toca.
+    Devuelve el año, o None si no tocaba. No hace commit.
+    """
+    if _tipo_matricula_regular(db, pago) is None or pago.estado != "PAGADO" or pago.id_matricula:
+        return None
+    from app.modules.enrollment import servicio_matricula
+    from app.modules.users.alumno import estados
+    from app.modules.users.alumno.models import Alumno
+
+    alumno = db.query(Alumno).filter(Alumno.id_alumno == pago.id_alumno).first()
+    if (alumno is None or not alumno.id_grado_ingreso
+            or estados.normalizar(alumno.estado_ingreso) not in (estados.ADMITIDO, estados.ESTUDIANTE)):
+        return None
+    if db.query(enrollment_models.Matricula.id_matricula).filter(
+            enrollment_models.Matricula.id_alumno == alumno.id_alumno).first():
+        return None
+    anio = servicio_matricula.anio_con_inscripcion_abierta(db)
+    nombrados = re.findall(r"\b(20\d{2})\b", pago.concepto or "")
+    if not anio or (nombrados and not any(_nombra(anio, t) for t in nombrados)):
+        return None
+    matricula = servicio_matricula.matricular_nuevo(db, alumno, anio)
+    pago.id_matricula = matricula.id_matricula
+    db.flush()
+    logger.info("Alumno %s inscrito en %s al pagar su matrícula (pago %s)",
+                alumno.id_alumno, anio.id_anio_escolar, getattr(pago, "id_pago", None))
+    return anio.id_anio_escolar
+
+
+def activar_sin_matricula(db: Session, pago) -> bool:
+    """El alumno SIN MATRICULA vuelve a ESTUDIANTE al pagar la MATRÍCULA de un
+    año regular vigente en el que está inscrito (su renovación, aprobada).
+
+    Pagar tarde la de un año terminado, o pagar antes de que se apruebe la
+    renovación, no lo cambia: en este último caso cambia al aprobarla
+    (servicio_matricula.crear_cobro_renovacion). No hace commit.
+    """
+    if _tipo_matricula_regular(db, pago) is None or pago.estado != "PAGADO":
+        return False
+    from app.modules.users.alumno import estados
+    from app.modules.users.alumno.models import Alumno
+
+    alumno = db.query(Alumno).filter(Alumno.id_alumno == pago.id_alumno).first()
+    if alumno is None or estados.normalizar(alumno.estado_ingreso) != estados.SIN_MATRICULA:
+        return False
+    anio, id_matricula = anio_para_cargos(db, pago)
+    if not anio or not id_matricula:
+        return False
+    alumno.estado_ingreso = estados.ESTUDIANTE
+    logger.info("Alumno %s pasa de SIN MATRICULA a ESTUDIANTE: pagó la matrícula de %s (pago %s)",
+                alumno.id_alumno, anio.id_anio_escolar, getattr(pago, "id_pago", None))
+    return True
 
 
 def activar_alumno_admitido(db: Session, pago) -> bool:
@@ -267,7 +371,8 @@ def activar_alumno_admitido(db: Session, pago) -> bool:
         if not _pago_de_solicitud_verano(db, id_pago)
     }
     if not set(CATEGORIAS_INGRESO) <= pagadas:
-        return False
+        # El exonerado del todo no paga matrícula: le basta con la vacante.
+        return exoneracion_pago.activar_si_corresponde(db, alumno.id_alumno) is not None
 
     alumno.estado_ingreso = estados.ESTUDIANTE
     logger.info("Alumno %s pasa de ADMITIDO a ESTUDIANTE: vacante y matrícula pagadas (pago %s)",
@@ -287,34 +392,59 @@ def _pago_de_solicitud_verano(db: Session, id_pago: int) -> bool:
 def generar_por_pago(db: Session, pago: "models.Pago") -> Optional[dict]:
     """Si `pago` es una MATRÍCULA (regular), genera los cargos de su año.
 
-    Además, con una vacante o una matrícula, pasa al alumno de ADMITIDO a
-    ESTUDIANTE si ya tiene pagadas las dos (ver activar_alumno_admitido).
+    Además pasa a ESTUDIANTE al ADMITIDO con vacante y matrícula pagadas
+    (activar_alumno_admitido) y al SIN MATRICULA que paga la de su año nuevo
+    (activar_sin_matricula).
 
     Devuelve None si el pago no es de matrícula; si lo es,
-    {"anio": id o None, "pensiones": n, "modulos": n}.
+    {"anio": id o None, "pensiones": n, "modulos": n, "sin_plantilla": bool,
+     "exoneracion": %, "motivo": por qué no hay año}.
     """
+    inscribir_si_falta(db, pago)
     # Antes del filtro de matrícula: pagar la VACANTE también puede completar
     # el ingreso, si la matrícula se pagó primero.
     activar_alumno_admitido(db, pago)
+    activar_sin_matricula(db, pago)
 
     if _tipo_matricula_regular(db, pago) is None:
         return None
 
-    anio, id_matricula = anio_para_cargos(db, pago)
+    anio, id_matricula, motivo = _resolver_anio(db, pago)
     if not anio:
-        return {"anio": None, "pensiones": 0, "modulos": 0}
+        return {"anio": None, "pensiones": 0, "modulos": 0, "sin_plantilla": False,
+                "exoneracion": 0.0, "motivo": motivo}
     creadas = generar_cargos_del_anio(db, pago.id_alumno, anio, id_matricula)
-    return {"anio": anio.id_anio_escolar, **creadas}
+    return {"anio": anio.id_anio_escolar, **creadas, "motivo": None}
+
+
+def es_aviso(resultado: Optional[dict]) -> bool:
+    """¿Hay algo que el administrador tenga que resolver?"""
+    return bool(resultado) and (resultado.get("motivo") == NO_INSCRITO or bool(resultado.get("sin_plantilla")))
 
 
 def describir(resultado: Optional[dict]) -> Optional[str]:
     """Una línea para pantallas y registros."""
     if resultado is None:
         return None
+    if resultado.get("motivo") == ANIO_TERMINADO:
+        return "Esa matrícula es de un año que ya terminó: no se generan pensiones."
     if not resultado.get("anio"):
-        return "No hay un año escolar vigente para generar las pensiones."
+        return ("ATENCIÓN: no se crearon pensiones ni módulos porque el alumno no está inscrito en "
+                "un año regular vigente. Si ya era alumno, aprueba o registra su renovación: ahí se "
+                "crearán solas. Si es nuevo, comprueba que tenga grado y que haya un año con "
+                "las inscripciones abiertas, edita este pago, ponlo en PENDIENTE y vuelve a confirmarlo.")
+    if exoneracion_pago.es_total(resultado.get("exoneracion")):
+        return "Está exonerado al 100 %: no se le crean pensiones ni módulos."
+    if resultado.get("sin_plantilla"):
+        return (f"ATENCIÓN: no se crearon las pensiones del año {resultado['anio']} porque no hay "
+                "ninguna pensión activa en Tipos de Pagos. Actívala, edita este pago, ponlo en "
+                "PENDIENTE y vuelve a confirmarlo.")
+    if not resultado["pensiones"] and not resultado["modulos"]:
+        return f"Ya tenía creadas sus pensiones y módulos del año {resultado['anio']}."
+    descuento = (f", con {exoneracion_pago.texto(resultado['exoneracion'])} de descuento"
+                 if resultado.get("exoneracion") else "")
     return (f"Pensiones del año {resultado['anio']} generadas "
-            f"({resultado['pensiones']} nuevas, {resultado['modulos']} módulos).")
+            f"({resultado['pensiones']} nuevas, {resultado['modulos']} módulos{descuento}).")
 
 
 def generar_por_pago_seguro(db: Session, pago: "models.Pago", origen: str) -> Optional[str]:
@@ -329,13 +459,14 @@ def generar_por_pago_seguro(db: Session, pago: "models.Pago", origen: str) -> Op
     # El cambio a ESTUDIANTE va fuera del punto de guardado: si luego fallan
     # las pensiones, el alumno pagó su matrícula igual y tiene que verse como
     # estudiante. También en su propio punto de guardado, por si acaso.
-    try:
-        with db.begin_nested():
-            activar_alumno_admitido(db, pago)
-    except SQLAlchemyError as e:
-        logger.error("[%s] No se pudo pasar a ESTUDIANTE al alumno %s (pago %s): %s", origen,
-                     getattr(pago, "id_alumno", None), getattr(pago, "id_pago", None),
-                     str(e).splitlines()[0][:200])
+    for activar in (activar_alumno_admitido, activar_sin_matricula):
+        try:
+            with db.begin_nested():
+                activar(db, pago)
+        except SQLAlchemyError as e:
+            logger.error("[%s] No se pudo pasar a ESTUDIANTE al alumno %s (pago %s): %s", origen,
+                         getattr(pago, "id_alumno", None), getattr(pago, "id_pago", None),
+                         str(e).splitlines()[0][:200])
 
     try:
         with db.begin_nested():

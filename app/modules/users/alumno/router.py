@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session, joinedload
 from typing import List
 from datetime import date, datetime
 from app.db.database import get_db
-from app.core.util.permisos import requiere_permiso
+from app.core.util.permisos import exigir_permiso, requiere_permiso
 from app.modules.users.models import Usuario 
 from app.modules.users.relacion_familiar.models import RelacionFamiliar
 from app.modules.users import models as al_models
@@ -16,6 +16,7 @@ from app.modules.users.familiar import schemas as familiar_schemas
 from app.modules.users.familiar import services as familiar_services
 from app.modules.academic.models import Grado, Seccion
 from app.modules.users.alumno import estados
+from app.modules.finance import exoneracion_pago
 from app.modules.finance import models as finance_models
 from app.core.util.security import get_current_user
 from app.core.util.password import get_password_hash
@@ -237,7 +238,8 @@ def listar_alumnos(
     # solo para leer su username.
     query = (
         db.query(models.Alumno)
-        .options(joinedload(models.Alumno.usuario), joinedload(models.Alumno.grado_ingreso))
+        .options(joinedload(models.Alumno.usuario),
+                 joinedload(models.Alumno.grado_ingreso).joinedload(Grado.nivel))
         .filter(models.Alumno.estado_ingreso != estados.RECHAZADO)
     )
 
@@ -251,6 +253,8 @@ def listar_alumnos(
             query = query.filter(models.Alumno.estado_ingreso == estados.RETIRADO)
         elif val_estado in [estados.ADMITIDO, estados.POSTULANTE]:
             query = query.filter(models.Alumno.estado_ingreso == val_estado)
+        elif estados.normalizar(val_estado) == estados.SIN_MATRICULA:
+            query = query.filter(models.Alumno.estado_ingreso == estados.SIN_MATRICULA)
 
     # `dni` se sigue aceptando por compatibilidad con llamadas antiguas
     termino = (busqueda or dni or "").strip()
@@ -259,7 +263,123 @@ def listar_alumnos(
 
     alumnos = query.all()
     _anotar_cobros_ingreso_pendientes(db, alumnos)
+    _anotar_renovacion_y_exoneracion(db, alumnos)
+    _anotar_grado_actual(db, alumnos)
     return alumnos
+
+
+def _anotar_grado_actual(db: Session, alumnos: list) -> None:
+    """El grado y el año de la matrícula regular más reciente de cada alumno.
+
+    `grado_ingreso` es con el que entró al colegio y no cambia al renovar. Una
+    sola consulta para toda la lista; si falla, la lista sale igual y la
+    pantalla muestra el grado de ingreso.
+    """
+    if not alumnos:
+        return
+    from app.modules.academic.models import AnioEscolar
+    from app.modules.enrollment.models import Matricula
+
+    recientes: dict[int, tuple] = {}
+    try:
+        filas = (
+            db.query(Matricula.id_alumno, Matricula.id_anio_escolar, Grado)
+            .join(AnioEscolar, AnioEscolar.id_anio_escolar == Matricula.id_anio_escolar)
+            .join(Grado, Grado.id_grado == Matricula.id_grado)
+            .options(joinedload(Grado.nivel))
+            .filter(Matricula.id_alumno.in_([a.id_alumno for a in alumnos]),
+                    # El verano no es el grado del alumno.
+                    func.coalesce(AnioEscolar.tipo, "REGULAR") != "VERANO",
+                    func.coalesce(Matricula.tipo_matricula, "REGULAR") != "VERANO")
+            .order_by(AnioEscolar.fecha_inicio, Matricula.id_matricula)
+            .all()
+        )
+        # De la más antigua a la más nueva: se queda la última.
+        for id_alumno, anio, grado in filas:
+            recientes[id_alumno] = (grado, anio)
+    except SQLAlchemyError as e:
+        logger.error("No se pudo leer el grado actual de los alumnos: %s",
+                     str(e).splitlines()[0][:200])
+        return
+    for a in alumnos:
+        a.grado_actual, a.anio_grado_actual = recientes.get(a.id_alumno, (None, None))
+
+
+def _anotar_renovacion_y_exoneracion(db: Session, alumnos: list) -> None:
+    """El % de exoneración de cada alumno y, a los SIN MATRICULA, el año en el
+    que ya están inscritos (renovaron y falta que paguen). Si falla, la lista
+    sale igual, sin ese detalle."""
+    if not alumnos:
+        return
+    try:
+        pcts = exoneracion_pago.porcentajes(db, [a.id_alumno for a in alumnos])
+        vigentes = exoneracion_pago.matriculas_vigentes(
+            db, [a.id_alumno for a in alumnos
+                 if estados.normalizar(a.estado_ingreso) == estados.SIN_MATRICULA])
+    except SQLAlchemyError as e:
+        logger.error("No se pudo leer la renovación y la exoneración de los alumnos: %s",
+                     str(e).splitlines()[0][:200])
+        return
+    for a in alumnos:
+        a.exoneracion_pago = float(pcts.get(a.id_alumno, 0))
+        a.anio_inscrito = vigentes.get(a.id_alumno, (None, None))[1]
+
+
+@router.get("/{id_alumno}/exoneracion-pagos")
+def ver_exoneracion_pagos(
+    id_alumno: int,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Exoneración del alumno y los cobros sin pagar que ya tiene creados."""
+    _solo_admin(current_user)
+    exigir_permiso(db, current_user, "gestion_estudiantes", "estudiantes")
+    _obtener_alumno(db, id_alumno)
+    try:
+        return exoneracion_pago.ficha(db, id_alumno)
+    except SQLAlchemyError as e:
+        logger.error("No se pudo leer la exoneración del alumno %s: %s", id_alumno, str(e).splitlines()[0][:200])
+        raise HTTPException(status_code=503, detail="No se pudo leer la exoneración. Inténtalo de nuevo en unos segundos.")
+
+
+@router.put("/{id_alumno}/exoneracion-pagos", dependencies=[Depends(requiere_permiso("gestion_estudiantes", "estudiantes", "editar"))])
+def guardar_exoneracion_pagos(
+    id_alumno: int,
+    datos: schemas.ExoneracionPagoEntrada,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Pone, cambia o quita (0 %) la exoneración de matrícula, pensiones y módulos.
+
+    Vale para los cobros que se creen desde ahora; los que ya existen no se
+    tocan y se devuelve cuántos son, para revisarlos en Caja.
+    """
+    _solo_admin(current_user)
+    try:
+        exoneracion_pago.asegurar_tabla(db)
+        alumno = db.query(models.Alumno).filter(
+            models.Alumno.id_alumno == id_alumno).with_for_update().first()
+        if not alumno:
+            raise HTTPException(status_code=404, detail="Alumno no encontrado")
+        if estados.normalizar(alumno.estado_ingreso) == estados.RECHAZADO:
+            raise HTTPException(status_code=409, detail="La solicitud de ese alumno fue rechazada: no se le puede exonerar.")
+        activado_en = exoneracion_pago.guardar(
+            db, id_alumno, datos.porcentaje, datos.motivo, current_user.get("id"))
+        db.commit()
+        salida = exoneracion_pago.ficha(db, id_alumno)
+    except HTTPException:
+        db.rollback()
+        raise
+    except SQLAlchemyError as e:
+        db.rollback()
+        logger.error("No se pudo guardar la exoneración del alumno %s: %s", id_alumno, str(e).splitlines()[0][:200])
+        raise HTTPException(status_code=503, detail="No se pudo guardar la exoneración. No se cambió nada; inténtalo de nuevo.")
+
+    mensaje = ("Exoneración retirada" if datos.porcentaje <= 0
+               else f"Exoneración de {exoneracion_pago.texto(datos.porcentaje)} guardada")
+    if activado_en:
+        mensaje += f". Ya estaba inscrito en {activado_en}: pasó a ESTUDIANTE"
+    return {**salida, "mensaje": mensaje + ".", "estado": alumno.estado_ingreso}
 
 
 def _anotar_cobros_ingreso_pendientes(db: Session, alumnos: list) -> None:
@@ -313,7 +433,10 @@ def listar_postulantes(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="No tienes permisos para ver solicitudes de admisión"
         )
-    query = db.query(models.Alumno).filter(
+    query = db.query(models.Alumno).options(
+        joinedload(models.Alumno.usuario),
+        joinedload(models.Alumno.grado_ingreso).joinedload(Grado.nivel),
+    ).filter(
         models.Alumno.estado_ingreso == estados.POSTULANTE
     )
     if busqueda and busqueda.strip():
@@ -329,100 +452,63 @@ def decidir_admision(
     current_user: dict = Depends(get_current_user) 
 ):
     
+    """Admite o rechaza a un postulante.
+
+    Al admitirlo, en la misma transacción: se crea su cuenta, se le inscribe en
+    el año regular con las inscripciones abiertas y se generan sus cobros de
+    vacante y matrícula, atados a esa matrícula. Si algo de eso no se puede
+    hacer, sigue siendo postulante y se dice por qué.
+    """
+    _solo_admin(current_user)
+    from app.modules.enrollment import servicio_matricula
+
+    inscripcion = None
     try:
-        
-        if current_user.get("rol") != "ADMIN":
-            raise HTTPException(status_code=403, detail="No puedes ver perfiles ajenos")
-        # 1. Buscar al alumno por su ID
-        alumno = db.query(models.Alumno).filter(models.Alumno.id_alumno == id_alumno).first()
+        # Bloqueado: un doble clic crearía dos veces los cobros.
+        alumno = db.query(models.Alumno).filter(
+            models.Alumno.id_alumno == id_alumno).with_for_update().first()
         if not alumno:
             raise HTTPException(status_code=404, detail="No se encontró el postulante")
+        if estados.normalizar(alumno.estado_ingreso) != estados.POSTULANTE:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Esa postulación ya se decidió: está como {alumno.estado_ingreso}. Actualiza la lista.")
 
         if aprobado:
-            # --- LÓGICA DE APROBACIÓN ---
             alumno.estado_ingreso = estados.ADMITIDO
             alumno.motivo_rechazo = None
-
-            # A. Crear su cuenta del campus (misma función que usa el alta manual)
+            # Su cuenta del campus (misma función que usa el alta manual)
             asegurar_usuario(db, alumno)
-
-
-            # C. Buscar el tipo de pago de Vacante y Matrícula (NUEVA LÓGICA MM-DD)
-            hoy = date.today()
-            hoy_md = hoy.strftime("%m-%d")
-
-            tipos_activos = db.query(finance_models.TipoPago).filter(finance_models.TipoPago.activo == True).all()
-
-            def esta_vigente(tipo):
-                inicio = tipo.fecha_inicio
-                fin = tipo.fecha_vencimiento
-                if inicio <= fin:
-                    return inicio <= hoy_md <= fin
-                else: # Cruza el año (ej: 11-01 a 02-28)
-                    return hoy_md >= inicio or hoy_md <= fin
-
-            def calcular_fecha_real(mm_dd: str) -> date:
-                mes, dia = map(int, mm_dd.split("-"))
-                anio_pago = hoy.year
-                # Si hoy es Nov/Dic y el pago es Ene/Feb, el pago es para el año que viene
-                if hoy.month >= 10 and mes <= 6:
-                    anio_pago += 1
-                try:
-                    return date(anio_pago, mes, dia)
-                except ValueError: # Febrero 29 en año no bisiesto -> Febrero 28
-                    return date(anio_pago, mes, dia - 1)
-
-            tipo_vacante = next((t for t in tipos_activos if t.categoria == 'VACANTE' and esta_vigente(t)), None)
-            tipo_matricula = next((t for t in tipos_activos if t.categoria == 'MATRICULA' and esta_vigente(t)), None)
-
-            if not tipo_vacante or not tipo_matricula:
-                raise Exception("Configuración faltante: Asegúrate de tener una plantilla de 'VACANTE' y una de 'MATRÍCULA' activas para la fecha de hoy.")
-
-            # D. Crear el registro de Pago (Actualizado)
-            nuevo_pago_vacante = finance_models.Pago(
-                id_alumno=alumno.id_alumno,
-                id_tipo_pago=tipo_vacante.id_tipo_pago, # <--- Se asocia al nuevo ID
-                concepto=f"{tipo_vacante.nombre} - {alumno.nombres} {alumno.apellidos}",
-                monto=tipo_vacante.costo,
-                mora=0.00,
-                monto_total=tipo_vacante.costo,
-                estado="PENDIENTE",
-                fecha_vencimiento=calcular_fecha_real(tipo_vacante.fecha_vencimiento) # <--- Toma la fecha del tipo de pago
-            )
-            db.add(nuevo_pago_vacante)
-
-            nuevo_pago_matricula = finance_models.Pago(
-                id_alumno=alumno.id_alumno,
-                id_tipo_pago=tipo_matricula.id_tipo_pago,
-                concepto=f"{tipo_matricula.nombre} - {alumno.nombres} {alumno.apellidos}",
-                monto=tipo_matricula.costo,
-                mora=0.00,
-                monto_total=tipo_matricula.costo,
-                estado="PENDIENTE",
-                fecha_vencimiento=calcular_fecha_real(tipo_matricula.fecha_vencimiento) 
-            )
-            db.add(nuevo_pago_matricula)
-            
+            db.flush()
+            inscripcion = servicio_matricula.inscribir_admitido(db, alumno)
         else:
-            # --- LÓGICA DE RECHAZO ---
             alumno.estado_ingreso = estados.RECHAZADO
-            alumno.motivo_rechazo = motivo
-
-        # Guardar todos los cambios de forma atómica
+            alumno.motivo_rechazo = " ".join((motivo or "").split()) or None
         db.commit()
-        return {
-            "status": "success", 
-            "message": f"El alumno ha sido {'admitido' if aprobado else 'rechazado'} correctamente."
-        }
-
+    except HTTPException:
+        db.rollback()
+        raise
+    except servicio_matricula.ErrorMatricula as e:
+        db.rollback()
+        raise HTTPException(status_code=e.status, detail=e.mensaje)
     except Exception as e:
-        db.rollback() # Si algo falla (ej: DNI de usuario duplicado), deshace todo
-        print(f"Error en decidir_admision: {str(e)}")
+        db.rollback()  # no queda nada a medias
+        logger.error("No se pudo decidir la admisión del alumno %s: %s: %s", id_alumno,
+                     type(e).__name__, str(e).splitlines()[0][:200] if str(e) else "")
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, 
-            detail=str(e) if "Configuración faltante" in str(e) else "Error al procesar la admisión"
-        )
-    
+            status_code=503,
+            detail="No se pudo procesar la admisión. No se cambió nada; inténtalo de nuevo.")
+
+    if not aprobado:
+        return {"status": "success", "message": "Postulación rechazada."}
+    return {
+        "status": "success",
+        "message": (f"Admitido e inscrito en {inscripcion['anio']}, {inscripcion['grado']}, con sus cobros "
+                    "de ingreso. Asígnale su sección en «Asignación de Estudiantes»."),
+        "anio": inscripcion["anio"],
+        "id_matricula": inscripcion["id_matricula"],
+    }
+
 @router.get("/detalle-completo/{id_alumno}")
 def obtener_detalle_postulante(id_alumno: int, db: Session = Depends(get_db), current_user: dict = Depends(get_current_user)):
     

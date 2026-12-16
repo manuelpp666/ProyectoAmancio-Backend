@@ -18,13 +18,17 @@ estas constantes. Nunca literales sueltos.
 POSTULANTE = "POSTULANTE"   # Envió su solicitud y espera respuesta
 ADMITIDO = "ADMITIDO"       # Aceptado, aún sin matrícula
 ESTUDIANTE = "ESTUDIANTE"   # Matriculado y cursando
+# Terminó su año y todavía no paga la matrícula del siguiente. Lo pone el cierre
+# del año (academic/cierre.py) y vuelve a ESTUDIANTE al pagar esa matrícula
+# (finance/cargos_anuales.py). Sigue entrando al campus: desde ahí renueva.
+SIN_MATRICULA = "SIN MATRICULA"
 RETIRADO = "RETIRADO"       # Dejó el colegio
 RECHAZADO = "RECHAZADO"     # Solicitud denegada
 
-ESTADOS = (POSTULANTE, ADMITIDO, ESTUDIANTE, RETIRADO, RECHAZADO)
+ESTADOS = (POSTULANTE, ADMITIDO, ESTUDIANTE, SIN_MATRICULA, RETIRADO, RECHAZADO)
 
 # Alumnos que ya forman parte del colegio
-ACTIVOS = (ADMITIDO, ESTUDIANTE)
+ACTIVOS = (ADMITIDO, ESTUDIANTE, SIN_MATRICULA)
 
 # Nombres antiguos que pudieran quedar en la base, y su equivalente actual.
 # "ACEPTADO" lo introdujo la carga inicial de 2026 y no significaba nada para
@@ -33,6 +37,8 @@ EQUIVALENCIAS = {
     "ACEPTADO": ESTUDIANTE,
     "ACTIVO": ESTUDIANTE,
     "ALUMNO": ESTUDIANTE,
+    "SIN_MATRICULA": SIN_MATRICULA,
+    "SIN MATRÍCULA": SIN_MATRICULA,
 }
 
 
