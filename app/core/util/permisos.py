@@ -20,7 +20,8 @@ LO QUE SE COMPRUEBA AQUÍ
     crea, cambia o borra algo desde el panel, y rechaza con 403 al
     administrador que no tenga esa acción marcada.
 
-    Las lecturas no: el mismo GET (niveles, grados, secciones...) lo usan
+    Las lecturas no (salvo las descargas de Reportes, que se llevan los datos
+    de todo el colegio): el mismo GET (niveles, grados, secciones...) lo usan
     muchas pantallas a la vez, y cerrarlo por pestaña rompería las demás. Que
     una pestaña no se vea sigue siendo cosa de la pantalla, como hasta ahora.
 
@@ -72,6 +73,10 @@ CATALOGO = {
         "recaudacion": _pestana(*ACCIONES),
         "conciliacion": _pestana("agregar", "editar"),
     },
+    "reportes": {
+        "deudores": _pestana(),
+        "matriculados": _pestana(),
+    },
     "academico": {
         "estructura": _pestana(*ACCIONES),
         "horarios": _pestana(*ACCIONES),
@@ -102,6 +107,15 @@ CATALOGO = {
     "notificaciones": _pestana("editar"),
 }
 
+# Pestañas nuevas que enseñan lo que antes estaba en otra. A quien nunca se le
+# configuraron se le da lo que tenía en la de origen, y no «permitido» sin más:
+# si no, quien no podía ver las deudas las vería al estrenar Reportes.
+# Espejo de HEREDADOS en src/config/permisos.ts.
+HEREDADOS = {
+    ("reportes", "deudores"): ("tramites_finanzas", "conciliacion"),
+    ("reportes", "matriculados"): ("gestion_estudiantes", "estudiantes"),
+}
+
 # Nombres para los mensajes de error: lo que el administrador ve en pantalla.
 ETIQUETAS = {
     "panel_control": "Dashboard",
@@ -124,6 +138,9 @@ ETIQUETAS = {
     "tramites_finanzas.tipos_pagos": "Tipos de Pagos",
     "tramites_finanzas.recaudacion": "Caja y Recaudación",
     "tramites_finanzas.conciliacion": "Conciliación BCP",
+    "reportes": "Reportes",
+    "reportes.deudores": "Lista de Deudores",
+    "reportes.matriculados": "Estudiantes Matriculados",
     "academico": "Cursos y Materias",
     "academico.estructura": "Estructura Escolar",
     "academico.horarios": "Gestión de Horarios",
@@ -182,7 +199,8 @@ def normalizar(permisos, plantilla=None) -> dict:
     administrador que tenía «Noticias» marcada de antes de existir las
     acciones conserva agregar, editar y eliminar.
     """
-    plantilla = CATALOGO if plantilla is None else plantilla
+    raiz = plantilla is None
+    plantilla = CATALOGO if raiz else plantilla
     guardado = permisos if isinstance(permisos, dict) else {}
     todo = guardado.get("all") is True
 
@@ -200,6 +218,12 @@ def normalizar(permisos, plantilla=None) -> dict:
             salida[clave] = _copiar(sub, False)
         else:
             salida[clave] = normalizar(valor, sub)
+
+    if raiz and not todo:
+        for (modulo, pestana), (modulo_origen, origen) in HEREDADOS.items():
+            rama = guardado.get(modulo)
+            if rama is None or (isinstance(rama, dict) and rama.get(pestana) is None):
+                salida[modulo][pestana] = salida[modulo_origen][origen]["ver"]
 
     # Sin «ver» no hay acciones: una acción marcada en una pestaña cerrada no
     # vale nada, y así no queda un permiso escondido que nadie ve en pantalla.
@@ -260,7 +284,8 @@ def _mensaje(ruta) -> str:
         verbo = VERBOS_POR_PESTANA.get(".".join(lugar), {}).get(accion, VERBOS[accion])
         return (f"No tienes permiso para {verbo} en «{etiqueta}». "
                 "Pídeselo a quien administra los permisos del panel.")
-    return (f"No tienes permiso para modificar «{etiqueta}». "
+    verbo = "ver" if lugar and lugar[0] == "reportes" else "modificar"
+    return (f"No tienes permiso para {verbo} «{etiqueta}». "
             "Pídeselo a quien administra los permisos del panel.")
 
 
