@@ -52,7 +52,9 @@ CATALOGO = {
     "gestion_estudiantes": {
         "estudiantes": _pestana("agregar", "editar", "eliminar"),
         "postulantes": _pestana("editar"),
-        "renovaciones": _pestana("editar"),
+        # editar = confirmar (aprobar, rechazar, renovar a mano);
+        # eliminar = deshacer una renovación ya aprobada.
+        "renovaciones": _pestana("editar", "eliminar"),
         "verano": _pestana("editar"),
         # Las notas en sí solo se leen; «editar» es encender o apagar si los
         # alumnos las ven en su campus (core/util/visibilidad_notas.py).
@@ -116,6 +118,15 @@ HEREDADOS = {
     ("reportes", "matriculados"): ("gestion_estudiantes", "estudiantes"),
 }
 
+# Acciones nuevas en una pestaña que ya existía. Sin esto, a quien tenía la
+# pestaña configurada se le daría la acción nueva sin más (lo no configurado se
+# da por permitido); así empieza igual que otra acción suya que se le parece.
+# Espejo de ACCIONES_HEREDADAS en src/config/permisos.ts.
+ACCIONES_HEREDADAS = {
+    # «Deshacer renovaciones» empieza como «Confirmar renovaciones».
+    ("gestion_estudiantes", "renovaciones", "eliminar"): "editar",
+}
+
 # Nombres para los mensajes de error: lo que el administrador ve en pantalla.
 ETIQUETAS = {
     "panel_control": "Dashboard",
@@ -174,6 +185,10 @@ VERBOS_POR_PESTANA = {
     "gestion_estudiantes.notas": {
         "editar": "cambiar la visibilidad de las notas",
     },
+    "gestion_estudiantes.renovaciones": {
+        "editar": "confirmar renovaciones",
+        "eliminar": "deshacer renovaciones",
+    },
 }
 
 
@@ -224,6 +239,11 @@ def normalizar(permisos, plantilla=None) -> dict:
             rama = guardado.get(modulo)
             if rama is None or (isinstance(rama, dict) and rama.get(pestana) is None):
                 salida[modulo][pestana] = salida[modulo_origen][origen]["ver"]
+        for (modulo, pestana, accion), origen in ACCIONES_HEREDADAS.items():
+            rama = guardado.get(modulo)
+            guardada = rama.get(pestana) if isinstance(rama, dict) else None
+            if isinstance(guardada, dict) and accion not in guardada:
+                salida[modulo][pestana][accion] = salida[modulo][pestana][origen]
 
     # Sin «ver» no hay acciones: una acción marcada en una pestaña cerrada no
     # vale nada, y así no queda un permiso escondido que nadie ve en pantalla.

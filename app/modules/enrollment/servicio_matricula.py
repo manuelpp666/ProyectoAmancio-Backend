@@ -8,6 +8,7 @@ Lo usan:
   * GET  /enrollment/opciones-inscripcion → años, secciones con cupo y cobros
   * GET/POST /enrollment/renovacion-manual
   * PATCH /enrollment/renovacion-solicitudes/{id}/decidir → mismo cálculo de grado
+  * GET/POST /enrollment/renovacion-solicitudes/{id}/deshacer
 
 Ninguna función hace commit: lo hace la ruta, para que todo (alumno, matrícula,
 cobros, solicitud) se guarde junto o no se guarde nada.
@@ -19,6 +20,7 @@ confirme la deuda).
 from __future__ import annotations
 
 import calendar
+import re
 from datetime import date, timedelta
 from typing import Optional
 
@@ -28,6 +30,7 @@ from app.modules.academic import models as ac
 from app.modules.enrollment import models as en
 from app.modules.finance import exoneracion_pago
 from app.modules.finance import models as fi
+from app.modules.finance import vencimientos
 from app.modules.users.alumno import estados
 from app.modules.users.alumno import models as al_models
 
@@ -206,32 +209,75 @@ def plantillas_inscripcion(db: Session,
     return elegidas
 
 
-def fecha_vencimiento_cobro(mm_dd: Optional[str], anio: ac.AnioEscolar,
-                            hoy: Optional[date] = None) -> date:
-    """La fecha MM-DD de la plantilla, puesta en el año que corresponde.
+def _mes_dia_plantilla(tipo: fi.TipoPago) -> tuple[int, int]:
+    """El MM-DD de la plantilla. Mal escrito, no se inventa una fecha: se avisa."""
+    texto = str(tipo.fecha_vencimiento or "").strip()
+    try:
+        mes, dia = map(int, texto.split("-"))
+        if not (1 <= mes <= 12 and 1 <= dia <= 31):
+            raise ValueError
+    except (ValueError, TypeError):
+        raise ErrorMatricula(
+            f"La plantilla «{tipo.nombre}» tiene una fecha de vencimiento inválida ({texto or 'vacía'}). "
+            "Corrígela en Trámites y Finanzas → Tipos de Pagos (mes-día, por ejemplo 10-10) y vuelve a intentarlo. "
+            "No se guardó nada.", codigo="PLANTILLA_FECHA")
+    return mes, dia
 
-    Es un cobro de antes de empezar las clases: se coloca en el año de inicio
-    del año escolar y, si cae después del inicio de clases, en el año anterior
-    (la matrícula de 2027 se paga a fines de 2026). Si esa fecha ya pasó, se
-    dan DIAS_GRACIA_COBRO días desde hoy.
+
+def _anio_calendario(anio: ac.AnioEscolar) -> int:
+    """El año del calendario del año académico: el de su inicio de clases o,
+    si no lo tiene, el que lleva en el nombre (2027)."""
+    if anio.fecha_inicio:
+        return anio.fecha_inicio.year
+    hallado = re.match(r"\s*(\d{4})", str(anio.id_anio_escolar or ""))
+    if hallado:
+        return int(hallado.group(1))
+    raise ErrorMatricula(
+        f"El año académico «{anio.id_anio_escolar}» no tiene fecha de inicio, así que no se sabe en qué año "
+        "vencen la vacante y la matrícula. Complétala en Estructura Escolar y vuelve a intentarlo. "
+        "No se guardó nada.", codigo="ANIO_SIN_FECHA")
+
+
+def fecha_vencimiento_cobro(tipo: fi.TipoPago, anio: ac.AnioEscolar,
+                            hoy: Optional[date] = None) -> date:
+    """La fecha MM-DD de la plantilla en el año de la matrícula: la de 2027
+    vence el 10/10/2027 si la plantilla dice 10-10.
+
+    Solo si esa fecha ya pasó (se inscribe a alguien tarde en el año en curso)
+    se dan DIAS_GRACIA_COBRO días desde hoy, para que no nazca vencida y con mora.
     """
     hoy = hoy or date.today()
-    gracia = hoy + timedelta(days=DIAS_GRACIA_COBRO)
-    try:
-        mes, dia = map(int, (mm_dd or "").split("-"))
-        base = anio.fecha_inicio.year if anio.fecha_inicio else hoy.year
-        candidata = date(base, mes, min(dia, calendar.monthrange(base, mes)[1]))
-        if anio.fecha_inicio and candidata > anio.fecha_inicio:
-            candidata = date(base - 1, mes, min(dia, calendar.monthrange(base - 1, mes)[1]))
-    except (ValueError, TypeError):
-        return gracia
-    return candidata if candidata >= hoy else gracia
+    mes, dia = _mes_dia_plantilla(tipo)
+    base = _anio_calendario(anio)
+    candidata = date(base, mes, min(dia, calendar.monthrange(base, mes)[1]))
+    return candidata if candidata >= hoy else hoy + timedelta(days=DIAS_GRACIA_COBRO)
+
+
+def fechas_cobros(db: Session, id_alumno: Optional[int], dni, plantillas: dict,
+                  anio: ac.AnioEscolar) -> dict:
+    """El vencimiento de cada cobro de `plantillas` ({categoría: plantilla}).
+
+    El BCP no admite dos cuotas del mismo alumno que vencen el mismo día (ver
+    finance/vencimientos.py). La fecha de la plantilla es un límite, así que la
+    que choca se adelanta un día en vez de pasarse: la matrícula se queda con
+    la suya (10/10) y la vacante va el día libre anterior (09/10).
+    """
+    hoy = date.today()
+    ocupados = vencimientos.dias_ocupados(db, id_alumno, dni) if id_alumno else set()
+    salida = {}
+    for categoria in sorted(plantillas, key=lambda c: 0 if c == "MATRICULA" else 1):
+        fecha = vencimientos.anterior_libre(fecha_vencimiento_cobro(plantillas[categoria], anio, hoy),
+                                            ocupados, no_antes_de=hoy)
+        ocupados.add(fecha)
+        salida[categoria] = fecha
+    return salida
 
 
 def vista_cobros(db: Session, anio: ac.AnioEscolar) -> list[dict]:
     plantillas = plantillas_inscripcion(db)
+    fechas = fechas_cobros(db, None, None, plantillas, anio)
     return [{"categoria": c, "nombre": t.nombre, "monto": float(t.costo or 0),
-             "vence": fecha_vencimiento_cobro(t.fecha_vencimiento, anio).isoformat()}
+             "vence": fechas[c].isoformat()}
             for c, t in plantillas.items()]
 
 
@@ -245,10 +291,11 @@ def crear_cobros_inscripcion(db: Session, alumno: al_models.Alumno, matricula: e
     """
     nuevos = []
     pct = exoneracion_pago.porcentaje(db, alumno.id_alumno)
-    for categoria, tipo in plantillas_inscripcion(db).items():
+    plantillas = {c: t for c, t in plantillas_inscripcion(db).items()
+                  if c != "MATRICULA" or (con_matricula and not exoneracion_pago.es_total(pct))}
+    fechas = fechas_cobros(db, alumno.id_alumno, alumno.dni, plantillas, anio)
+    for categoria, tipo in plantillas.items():
         exonera = categoria == "MATRICULA"
-        if exonera and (not con_matricula or exoneracion_pago.es_total(pct)):
-            continue
         importe = exoneracion_pago.aplicar(tipo.costo, pct if exonera else 0)
         pago = fi.Pago(
             id_alumno=alumno.id_alumno,
@@ -260,7 +307,7 @@ def crear_cobros_inscripcion(db: Session, alumno: al_models.Alumno, matricula: e
             mora=0,
             monto_total=importe,
             estado="PENDIENTE",
-            fecha_vencimiento=fecha_vencimiento_cobro(tipo.fecha_vencimiento, anio),
+            fecha_vencimiento=fechas[categoria],
         )
         db.add(pago)
         nuevos.append(pago)
@@ -381,7 +428,8 @@ def crear_cobro_renovacion(db: Session, alumno: al_models.Alumno, matricula: en.
         mora=0,
         monto_total=importe,
         estado="PENDIENTE",
-        fecha_vencimiento=fecha_vencimiento_cobro(tipo.fecha_vencimiento, anio),
+        fecha_vencimiento=fechas_cobros(db, alumno.id_alumno, alumno.dni,
+                                        {"MATRICULA": tipo}, anio)["MATRICULA"],
     )
     db.add(pago)
     return pago, True
@@ -402,7 +450,8 @@ def vista_cobro_renovacion(db: Session, id_alumno: int, anio: ac.AnioEscolar) ->
     tipo = plantillas_inscripcion(db, ("MATRICULA",))["MATRICULA"]
     return {"nuevo": True, "nombre": f"{tipo.nombre} {anio.id_anio_escolar}",
             "monto": float(exoneracion_pago.aplicar(tipo.costo, pct)),
-            "vence": fecha_vencimiento_cobro(tipo.fecha_vencimiento, anio).isoformat(), "estado": "PENDIENTE",
+            "vence": fechas_cobros(db, id_alumno, None, {"MATRICULA": tipo}, anio)["MATRICULA"].isoformat(),
+            "estado": "PENDIENTE",
             "exoneracion": float(pct)}
 
 
@@ -824,4 +873,204 @@ def renovar(db: Session, id_alumno: int, id_anio_destino: str, id_grado: Optiona
             "id_pago": cobro.id_pago, "concepto": cobro.concepto,
             "monto": float(cobro.monto_total or 0), "nuevo": cobro_nuevo,
             "vence": cobro.fecha_vencimiento.isoformat() if cobro.fecha_vencimiento else None},
+    }
+
+
+# --- Deshacer una renovación ------------------------------------------------
+# Para cuando se aprobó por error (p. ej. a quien debía pensiones). Deja todo
+# como antes de aprobar: borra la matrícula del año destino y los cobros sin
+# pagar que colgaban de ella, devuelve al alumno a SIN MATRICULA si es lo que
+# era, y la solicitud queda rechazada o pendiente.
+#
+# No se deshace lo que ya tiene consecuencias de verdad: un pago cobrado o
+# notas, asistencia o conducta en ese año. Eso se arregla antes a mano.
+
+# Tablas que guardan algo del alumno en esa matrícula, y cómo nombrarlo.
+REGISTROS_DE_MATRICULA = (
+    ("nota", "notas"),
+    ("evaluacion_final", "notas finales"),
+    ("resumen_nota", "notas finales"),
+    ("asistencia", "asistencia"),
+    ("nota_conducta", "notas de conducta"),
+    ("exoneracion_curso", "cursos exonerados"),
+    ("exoneracion", "descuentos de matrícula"),
+    ("solicitud_verano", "inscripciones de verano"),
+)
+PENDIENTES = ("PENDIENTE", "VENCIDO")
+
+
+def _registros_en(db: Session, ids_matricula: list[int]) -> list[str]:
+    """Qué hay ya guardado en esas matrículas (nombres sin repetir)."""
+    from sqlalchemy import bindparam, text
+
+    hay: list[str] = []
+    for tabla, nombre in REGISTROS_DE_MATRICULA:
+        consulta = text(f"SELECT 1 FROM {tabla} WHERE id_matricula IN :ids LIMIT 1").bindparams(
+            bindparam("ids", expanding=True))
+        if db.execute(consulta, {"ids": ids_matricula}).first() and nombre not in hay:
+            hay.append(nombre)
+    return hay
+
+
+def _soles(monto) -> str:
+    return f"S/ {float(monto or 0):,.2f}"
+
+
+def analizar_deshacer(db: Session, id_solicitud: int, bloquear: bool = False) -> dict:
+    """Qué pasaría al deshacer esa renovación. No cambia nada.
+
+    Lo que impide deshacerla va en `bloqueo` (texto), para que la pantalla lo
+    enseñe antes de intentarlo. Solicitud inexistente → ErrorMatricula 404.
+    """
+    q = db.query(en.SolicitudMatricula).filter(en.SolicitudMatricula.id_solicitud_matricula == id_solicitud)
+    solicitud = (q.with_for_update() if bloquear else q).first()
+    if not solicitud:
+        raise ErrorMatricula("La solicitud de renovación no existe.", status=404)
+    alumno = db.query(al_models.Alumno).filter(al_models.Alumno.id_alumno == solicitud.id_alumno).first()
+    if not alumno:
+        raise ErrorMatricula("El alumno de esta solicitud ya no existe.", status=404)
+
+    salida = {
+        "solicitud": solicitud, "alumno": alumno, "matriculas": [], "cobros": [],
+        "anulados": [], "estado_actual": estados.normalizar(alumno.estado_ingreso),
+        "estado_final": estados.normalizar(alumno.estado_ingreso), "bloqueo": None,
+    }
+    if solicitud.estado != "APROBADA":
+        salida["bloqueo"] = (f"Esta solicitud está {(solicitud.estado or 'sin estado').lower()}: "
+                             "solo se puede deshacer una renovación aprobada.")
+        return salida
+
+    anio = db.query(ac.AnioEscolar).filter(ac.AnioEscolar.id_anio_escolar == solicitud.anio_destino).first()
+    if anio and anio.fecha_fin and anio.fecha_fin < date.today():
+        salida["bloqueo"] = f"El año {solicitud.anio_destino} ya terminó: su matrícula ya no se puede deshacer."
+        return salida
+
+    qm = (db.query(en.Matricula).options(joinedload(en.Matricula.grado), joinedload(en.Matricula.seccion))
+          .filter(en.Matricula.id_alumno == alumno.id_alumno,
+                  en.Matricula.id_anio_escolar == solicitud.anio_destino))
+    matriculas = (qm.with_for_update() if bloquear else qm).all()
+    salida["matriculas"] = matriculas
+    if not matriculas:
+        return salida  # ya no tenía matrícula: solo queda cambiar la solicitud
+    ids = [m.id_matricula for m in matriculas]
+
+    pagos = db.query(fi.Pago).filter(fi.Pago.id_matricula.in_(ids)).order_by(fi.Pago.id_pago).all()
+    pagados = [p for p in pagos if p.estado == "PAGADO"]
+    salida["cobros"] = [p for p in pagos if p.estado in PENDIENTES]
+    salida["anulados"] = [p for p in pagos if p.estado not in PENDIENTES and p.estado != "PAGADO"]
+    if pagados:
+        p = pagados[0]
+        otros = f" y {len(pagados) - 1} pago(s) más" if len(pagados) > 1 else ""
+        salida["bloqueo"] = (f"Ya pagó «{p.concepto}» ({_soles(p.monto_total)}){otros} de {solicitud.anio_destino}. "
+                             "No se puede deshacer una renovación con pagos cobrados: si hay que devolver "
+                             "ese dinero, resuélvelo primero en Caja y Recaudación.")
+        return salida
+
+    registros = _registros_en(db, ids)
+    if salida["cobros"]:
+        from sqlalchemy import bindparam, text
+        verano = text("SELECT 1 FROM solicitud_verano WHERE id_pago IN :ids LIMIT 1").bindparams(
+            bindparam("ids", expanding=True))
+        if (db.execute(verano, {"ids": [p.id_pago for p in salida["cobros"]]}).first()
+                and "inscripciones de verano" not in registros):
+            registros.append("inscripciones de verano")
+    if registros:
+        salida["bloqueo"] = (f"Ya tiene {', '.join(registros)} en {solicitud.anio_destino}. "
+                             "No se puede deshacer una matrícula que ya se está usando.")
+        return salida
+
+    # Vuelve a SIN MATRICULA quien lo era antes de aprobar: su año ya se cerró
+    # y, sin esta matrícula, no le queda otra vigente. Si su año sigue en curso
+    # (o nunca se cerró), sigue siendo ESTUDIANTE como hasta ahora.
+    if salida["estado_actual"] == estados.ESTUDIANTE and solicitud.id_anio_escolar_origen:
+        from app.modules.academic import cierre
+        vigentes = [m for m in matriculas_vigentes_sin(db, alumno.id_alumno, ids)]
+        if not vigentes and cierre.cierre_vigente(db, solicitud.id_anio_escolar_origen):
+            salida["estado_final"] = estados.SIN_MATRICULA
+    return salida
+
+
+def matriculas_vigentes_sin(db: Session, id_alumno: int, sin: list[int]) -> list[int]:
+    """Matrículas en años regulares que no han terminado, salvo las indicadas."""
+    from sqlalchemy import or_
+
+    filas = (db.query(en.Matricula.id_matricula)
+             .join(ac.AnioEscolar, ac.AnioEscolar.id_anio_escolar == en.Matricula.id_anio_escolar)
+             .filter(en.Matricula.id_alumno == id_alumno, ac.AnioEscolar.tipo == "REGULAR",
+                     en.Matricula.estado != "RETIRADO", en.Matricula.id_matricula.notin_(sin),
+                     or_(ac.AnioEscolar.fecha_fin.is_(None), ac.AnioEscolar.fecha_fin >= date.today()))
+             .all())
+    return [f[0] for f in filas]
+
+
+def serializar_deshacer(a: dict) -> dict:
+    s, al = a["solicitud"], a["alumno"]
+    return {
+        "id_solicitud": s.id_solicitud_matricula,
+        "alumno": f"{al.nombres} {al.apellidos}",
+        "dni": al.dni,
+        "anio_destino": s.anio_destino,
+        "matricula": [{
+            "anio": m.id_anio_escolar,
+            "grado": nombre_grado(m.grado),
+            "seccion": m.seccion.nombre if m.seccion else None,
+        } for m in a["matriculas"]],
+        "cobros": [{
+            "id_pago": p.id_pago, "concepto": p.concepto, "monto": float(p.monto_total or 0),
+            "estado": p.estado,
+            "vence": p.fecha_vencimiento.isoformat() if p.fecha_vencimiento else None,
+        } for p in a["cobros"]],
+        "estado_actual": a["estado_actual"],
+        "estado_final": a["estado_final"],
+        "bloqueo": a["bloqueo"],
+        "puede_deshacer": not a["bloqueo"],
+    }
+
+
+MOTIVO_POR_DEFECTO = ("Tu renovación de matrícula fue anulada porque tienes pagos pendientes del año. "
+                      "Ponte al día y vuelve a solicitarla.")
+
+
+def deshacer_renovacion(db: Session, id_solicitud: int, rechazar: bool,
+                        motivo: Optional[str] = None) -> dict:
+    """Deshace una renovación aprobada. No hace commit.
+
+    Devuelve lo que hizo y las instantáneas de los cobros borrados (para el
+    registro de ajustes, que se escribe después del commit).
+    """
+    from app.modules.finance import ajustes
+
+    a = analizar_deshacer(db, id_solicitud, bloquear=True)
+    if a["bloqueo"]:
+        raise ErrorMatricula(a["bloqueo"], status=409)
+    solicitud, alumno = a["solicitud"], a["alumno"]
+
+    borrados = []
+    for p in a["cobros"]:
+        borrados.append(ajustes.instantanea(p))
+        db.delete(p)
+    for p in a["anulados"]:
+        p.id_matricula = None  # un cobro anulado se conserva, sin la matrícula
+    db.flush()
+    for m in a["matriculas"]:
+        db.delete(m)
+    if a["estado_final"] != a["estado_actual"]:
+        alumno.estado_ingreso = a["estado_final"]
+
+    texto = " ".join((motivo or "").split())[:500]
+    if rechazar:
+        solicitud.estado = "RECHAZADA"
+        solicitud.respuesta_admin = texto or MOTIVO_POR_DEFECTO
+    else:
+        solicitud.estado = "PENDIENTE"
+        solicitud.respuesta_admin = None
+    db.flush()
+    return {
+        "alumno": f"{alumno.nombres} {alumno.apellidos}",
+        "anio": solicitud.anio_destino,
+        "estado_solicitud": solicitud.estado,
+        "matriculas": len(a["matriculas"]),
+        "cobros": borrados,
+        "estado_alumno": a["estado_final"],
+        "cambio_estado": a["estado_final"] != a["estado_actual"],
     }

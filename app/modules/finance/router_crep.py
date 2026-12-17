@@ -28,6 +28,7 @@ from app.core.util.permisos import exigir_permiso, requiere_permiso
 from app.modules.finance import ajustes as aju
 from app.modules.finance import conciliacion as con
 from app.modules.finance import models as fin
+from app.modules.finance import vencimientos
 from app.modules.finance.crep import ErrorFormatoBCP
 from app.modules.reportes import deudores as rep_deudores
 
@@ -415,6 +416,19 @@ def incorporar_cambios(db: Session = Depends(get_db),
 # Generación del archivo de cobranza
 # ---------------------------------------------------------------------------
 
+def _separar_vencimientos(db: Session, current_user: dict) -> list:
+    """Antes de armar el archivo: dos cuotas del mismo alumno que vencen el
+    mismo día hacen que el BCP lo devuelva. Se corre una al siguiente día libre."""
+    try:
+        return vencimientos.separar_repetidos(db, usuario=current_user)
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(
+            503, "No se pudieron corregir las cuotas que vencen el mismo día para un mismo alumno, "
+                 "y el BCP rechazaría el archivo. No se cambió nada; inténtalo de nuevo en un momento. "
+                 f"({type(e).__name__})")
+
+
 @router.get("/vista-previa")
 def vista_previa(db: Session = Depends(get_db),
                  current_user: dict = Depends(get_current_user)):
@@ -435,6 +449,7 @@ def descargar(db: Session = Depends(get_db),
               current_user: dict = Depends(get_current_user)):
     """El archivo CREP, listo para subir al BCP."""
     _solo_admin(current_user)
+    _separar_vencimientos(db, current_user)
     try:
         contenido, _ = con.generar_archivo_crep(db)
     except ErrorFormatoBCP as e:
@@ -467,6 +482,7 @@ def descargar_excel(db: Session = Depends(get_db),
         raise HTTPException(
             503, "Falta la librería openpyxl en el servidor para exportar a Excel")
 
+    _separar_vencimientos(db, current_user)
     cuotas = con.cuotas_para_crep(db)
     if not cuotas:
         raise HTTPException(400, "No hay ninguna cuota pendiente que exportar")

@@ -19,6 +19,7 @@ from app.modules.academic import models as ac_models
 from app.modules.enrollment import models as en_models
 from app.modules.management import models as mn_models
 from app.modules.finance import models as fi_models
+from app.modules.finance import vencimientos
 from app.modules.pagina_principal import models as cfg_models
 from app.modules.users.alumno import models as al_models
 from app.modules.users.alumno import estados as estados_alumno
@@ -482,7 +483,7 @@ def crear_pago_verano(db: Session, alumno, anio_verano):
         mora=0,
         monto_total=tipo.costo,
         estado="PENDIENTE",
-        fecha_vencimiento=fecha_venc,
+        fecha_vencimiento=vencimientos.dia_libre(db, alumno.id_alumno, fecha_venc, dni=alumno.dni),
     )
     db.add(pago)
     db.flush()

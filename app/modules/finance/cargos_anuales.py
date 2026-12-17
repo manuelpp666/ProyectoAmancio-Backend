@@ -54,7 +54,7 @@ from sqlalchemy.orm import Session
 
 from app.modules.academic import models as academic_models
 from app.modules.enrollment import models as enrollment_models
-from app.modules.finance import exoneracion_pago, models
+from app.modules.finance import exoneracion_pago, models, vencimientos
 
 logger = logging.getLogger("cargos_anuales")
 
@@ -153,6 +153,12 @@ def _resolver_anio(db: Session, pago: "models.Pago") -> tuple[Optional[academic_
     return activo, (mat.id_matricula if mat else None), None
 
 
+def _reservar(ocupados: set, fecha: date) -> date:
+    libre = vencimientos.siguiente_libre(fecha, ocupados)
+    ocupados.add(libre)
+    return libre
+
+
 def generar_cargos_del_anio(db: Session, id_alumno: int, anio: academic_models.AnioEscolar,
                             id_matricula: Optional[int] = None) -> dict:
     """Crea las pensiones y módulos de `anio` que el alumno todavía no tenga,
@@ -175,6 +181,9 @@ def generar_cargos_del_anio(db: Session, id_alumno: int, anio: academic_models.A
     # no hace autoflush): sin esto, dos plantillas de pensión activas
     # duplicarían cada mes.
     conceptos_nuevos: set[str] = set()
+    # Días en que ya le vence algo: el BCP no admite dos cuotas del mismo
+    # alumno el mismo día, así que una nueva que caiga ahí se corre al siguiente.
+    ocupados = vencimientos.dias_ocupados(db, id_alumno)
 
     # --- PENSIONES: una por cada mes del año escolar ---
     plantillas_pension = db.query(models.TipoPago).filter(
@@ -213,7 +222,7 @@ def generar_cargos_del_anio(db: Session, id_alumno: int, anio: academic_models.A
                     mora=0,
                     monto_total=importe,
                     estado="PENDIENTE",
-                    fecha_vencimiento=date(a, mes, min(dia_venc, ultimo_dia)),
+                    fecha_vencimiento=_reservar(ocupados, date(a, mes, min(dia_venc, ultimo_dia))),
                 ))
                 creadas["pensiones"] += 1
 
@@ -251,7 +260,7 @@ def generar_cargos_del_anio(db: Session, id_alumno: int, anio: academic_models.A
                 mora=0,
                 monto_total=importe,
                 estado="PENDIENTE",
-                fecha_vencimiento=fecha_venc,
+                fecha_vencimiento=_reservar(ocupados, fecha_venc),
             ))
             creadas["modulos"] += 1
 

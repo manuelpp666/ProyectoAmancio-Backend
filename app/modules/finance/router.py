@@ -14,6 +14,7 @@ from . import models, schemas
 from . import ajustes
 from . import cargos_anuales
 from . import exoneracion_pago
+from . import vencimientos
 from app.modules.academic import models as academic_models
 from app.modules.users.alumno import models as user_models
 from app.modules.enrollment import models as er_models
@@ -286,7 +287,9 @@ async def solicitar_tramite(
             # Fecha de vencimiento para que el pago sea visible en Recaudación
             # y pueda confirmarse (además del pago vía BCP). El plazo lo define
             # el tipo de trámite (dias_vencimiento).
-            fecha_vencimiento=date.today() + timedelta(days=(tipo_tramite.dias_vencimiento or 15)),
+            # Un día que no tenga ya otra cuota suya: el BCP no admite dos el mismo día.
+            fecha_vencimiento=vencimientos.dia_libre(
+                db, id_alumno, date.today() + timedelta(days=(tipo_tramite.dias_vencimiento or 15))),
         )
         db.add(nuevo_pago)
         db.commit()
@@ -438,15 +441,17 @@ def crear_pago(datos: schemas.PagoManualCreate, db: Session = Depends(get_db),
                 status_code=409,
                 detail=f"El alumno ya tiene «{v.concepto}» pendiente (S/ {Decimal(str(v.monto_total or 0)):.2f}{venc}). "
                        f"Si te lo pagó, usa «Confirmar pago» en esa fila; si es otro cobro, cambia el concepto.")
-        # El banco identifica cada cuota por DNI + vencimiento. Con el mismo
-        # vencimiento las distingue por el importe; si también coincide, el
-        # cobro llegaría como ambiguo y habría que resolverlo a mano.
-        if (not datos.ya_pagado and v.fecha_vencimiento == vencimiento
-                and abs(Decimal(str(v.monto_total or 0)) - total) < _CENTIMO):
+        # El banco identifica cada cuota por DNI + vencimiento: dos cuotas del
+        # mismo alumno el mismo día hacen que rechace el archivo de cobranza
+        # («… y Fecha de Vencimiento se encuentran repetido»), aunque el
+        # importe sea distinto.
+        if not datos.ya_pagado and v.fecha_vencimiento == vencimiento:
+            libre = vencimientos.dia_libre(db, alumno.id_alumno, vencimiento, dni=alumno.dni)
             raise HTTPException(
                 status_code=409,
-                detail=f"El alumno ya tiene «{v.concepto}» por el mismo importe y con el mismo vencimiento "
-                       f"({vencimiento:%d/%m/%Y}). El banco no podría distinguirlas: elige otro día de vencimiento.")
+                detail=f"El alumno ya tiene «{v.concepto}» que vence ese mismo día ({vencimiento:%d/%m/%Y}). "
+                       f"El BCP no acepta dos cuotas del mismo alumno con la misma fecha de vencimiento: "
+                       f"elige otro día (el {libre:%d/%m/%Y} está libre).")
 
     pago = models.Pago(
         id_usuario=current_user.get("id"),   # quién lo registró, sacado de la sesión

@@ -627,6 +627,72 @@ def decidir_solicitud_renovacion(
     return {"mensaje": mensaje, "estado": solicitud.estado}
 
 
+class DeshacerRenovacionRequest(BaseModel):
+    # True: la solicitud queda RECHAZADA (el alumno ve el motivo y puede volver
+    # a pedirla). False: vuelve a PENDIENTE, para decidirla otra vez.
+    rechazar: bool = True
+    motivo: Optional[str] = Field(None, max_length=500)
+
+
+@router.get("/renovacion-solicitudes/{id_solicitud}/deshacer",
+            dependencies=[Depends(requiere_permiso("gestion_estudiantes", "renovaciones", "eliminar"))])
+def vista_previa_deshacer(id_solicitud: int, db: Session = Depends(get_db),
+                          current_user: dict = Depends(require_roles("ADMIN"))):
+    """Lo que se borraría al deshacer esa renovación, o por qué no se puede. No escribe nada."""
+    try:
+        return servicio_matricula.serializar_deshacer(servicio_matricula.analizar_deshacer(db, id_solicitud))
+    except ErrorMatricula as e:
+        raise _http(e)
+    except SQLAlchemyError as e:
+        db.rollback()
+        logger.error("No se pudo revisar la renovación %s para deshacerla: %s",
+                     id_solicitud, str(e).splitlines()[0][:200])
+        raise HTTPException(status_code=503, detail="No se pudo revisar la renovación. Inténtalo de nuevo.")
+
+
+@router.post("/renovacion-solicitudes/{id_solicitud}/deshacer",
+             dependencies=[Depends(requiere_permiso("gestion_estudiantes", "renovaciones", "eliminar"))])
+def deshacer_renovacion(id_solicitud: int, datos: DeshacerRenovacionRequest,
+                        db: Session = Depends(get_db),
+                        current_user: dict = Depends(require_roles("ADMIN"))):
+    """Deshace una renovación aprobada por error: borra la matrícula del año
+    destino y sus cobros sin pagar, todo junto o nada."""
+    from app.modules.finance import ajustes
+
+    if datos.rechazar and datos.motivo is not None and not datos.motivo.strip():
+        datos.motivo = None
+    try:
+        hecho = servicio_matricula.deshacer_renovacion(db, id_solicitud, datos.rechazar, datos.motivo)
+        db.commit()
+    except ErrorMatricula as e:
+        db.rollback()
+        raise _http(e)
+    except SQLAlchemyError as e:
+        db.rollback()
+        logger.error("No se pudo deshacer la renovación %s: %s", id_solicitud, str(e).splitlines()[0][:200])
+        raise HTTPException(status_code=503,
+                            detail="No se pudo deshacer la renovación. No se cambió nada; inténtalo de nuevo.")
+
+    logger.info("Renovación %s deshecha por el usuario %s: %s, %s matrícula(s) y %s cobro(s) borrados; "
+                "solicitud %s", id_solicitud, current_user.get("id"), hecho["alumno"],
+                hecho["matriculas"], len(hecho["cobros"]), hecho["estado_solicitud"])
+    # Cada cobro borrado sale del archivo del BCP: que quede constancia, como
+    # cuando se borra una cuota en Caja. Nunca lanza.
+    ajustes.anotar(*(ajustes.apunte("ELIMINACION", c, {}, usuario=current_user,
+                                    detalle=f"Cobro eliminado al deshacer la renovación de matrícula "
+                                            f"{hecho['anio']}") for c in hecho["cobros"]))
+
+    partes = [f"Se deshizo la renovación de {hecho['alumno']} para {hecho['anio']}"]
+    if hecho["cobros"]:
+        partes.append(f"se eliminó{'n' if len(hecho['cobros']) > 1 else ''} "
+                      f"{len(hecho['cobros'])} cobro{'s' if len(hecho['cobros']) > 1 else ''} sin pagar")
+    if hecho["cambio_estado"]:
+        partes.append(f"el alumno volvió a {hecho['estado_alumno']}")
+    mensaje = ", ".join(partes) + (". La solicitud quedó rechazada." if hecho["estado_solicitud"] == "RECHAZADA"
+                                   else ". La solicitud volvió a pendiente.")
+    return {"mensaje": mensaje, "estado": hecho["estado_solicitud"]}
+
+
 # --- EXONERACIONES ---
 @router.post("/exoneracion/", response_model=schemas.ExoneracionResponse, dependencies=[Depends(require_roles("ADMIN")), Depends(requiere_permiso("academico", "estudiantes", "editar"))])
 def crear_exoneracion(exoneracion: schemas.ExoneracionCreate, db: Session = Depends(get_db), current_user: dict = Depends(get_current_user)):

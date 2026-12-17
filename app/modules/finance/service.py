@@ -2,7 +2,7 @@ from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import or_, case
 from datetime import datetime, date, timedelta
 import calendar
-from . import exoneracion_pago, models
+from . import exoneracion_pago, models, vencimientos
 from app.modules.academic import models as academic_models
 from app.modules.enrollment import models as enrollment_models
 from app.modules.users.alumno import models as user_models
@@ -81,7 +81,8 @@ class FinanceService:
                 monto=importe,
                 monto_total=importe,
                 estado="PENDIENTE",
-                fecha_vencimiento=date(anio, mes, ultimo_dia),
+                fecha_vencimiento=vencimientos.dia_libre(
+                    db, id_alumno, date(anio, mes, ultimo_dia), dni=alumno.dni if alumno else None),
                 mora=0
             )
             db.add(nuevo_pago)
