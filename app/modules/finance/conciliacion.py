@@ -497,6 +497,34 @@ def _explicar_ya_cobrada(ya: "CuotaPagada", pago: PagoBCP) -> Tuple[str, str, Op
             None)
 
 
+def _misma_operacion(pagadas: List, pago: PagoBCP):
+    """La cuota ya cobrada con ESTE mismo cobro (misma operación del banco)."""
+    entrante = normalizar_operacion(pago.operacion)
+    if not entrante:
+        return None
+    for c in pagadas or []:
+        if normalizar_operacion(getattr(c, "operacion", None)) == entrante:
+            return c
+    return None
+
+
+def _pagada_que_explica(pagadas: List, pago: PagoBCP):
+    """De las cuotas ya cobradas que encajan con un cobro, la que lo explica.
+
+    Un alumno puede tener varias cobradas con el mismo vencimiento (vacante y
+    matrícula, pensión y módulo). Antes se miraba solo la primera: al volver a
+    subir el reporte del día, el cobro de la matrícula se comparaba con la
+    vacante, no coincidía la operación y salía como «ya pagado, revisa si se
+    pagó dos veces» en lugar de «repetido». Ahora manda la misma operación,
+    luego el importe, y solo si nada decide, la primera.
+    """
+    if not pagadas:
+        return None
+    return (_misma_operacion(pagadas, pago)
+            or _misma_por_importe(pagadas, pago)
+            or pagadas[0])
+
+
 def _misma_por_importe(candidatos: List, pago: PagoBCP):
     """La cuota cuyo importe cuadra clavado con lo que se pagó.
 
@@ -574,7 +602,8 @@ def _conciliar_reporte(db: Session, indice: IndiceDeudas, reporte, lote,
                 # que un depósito de un desconocido, y no había cómo separarlos.
                 pagadas = indice.buscar_pagada(pago)
                 if pagadas:
-                    resultado, detalle, cierre = _explicar_ya_cobrada(pagadas[0], pago)
+                    resultado, detalle, cierre = _explicar_ya_cobrada(
+                        _pagada_que_explica(pagadas, pago), pago)
                 else:
                     resultado = "SIN_COINCIDENCIA"
                     detalle = (f"No hay cuota pendiente para el documento "
@@ -600,7 +629,9 @@ def _conciliar_reporte(db: Session, indice: IndiceDeudas, reporte, lote,
                     # alumno debe dos cosas el mismo día —la pensión y el
                     # módulo— y una ya estaba pagada: queda la otra de
                     # candidata y sus importes no tienen por qué coincidir.
-                    gemela = _misma_por_importe(indice.buscar_pagada(pago), pago)
+                    ya_cobradas = indice.buscar_pagada(pago)
+                    gemela = (_misma_operacion(ya_cobradas, pago)
+                              or _misma_por_importe(ya_cobradas, pago))
                     if gemela is not None:
                         resultado, detalle, cierre = _explicar_ya_cobrada(gemela, pago)
                     else:
