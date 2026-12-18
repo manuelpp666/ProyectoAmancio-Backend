@@ -1,5 +1,5 @@
 """
-Qué le falta pagar a un alumno para poder pedir la renovación de su matrícula.
+Qué le falta pagar a un alumno para poder renovar su matrícula.
 
 REGLA (decidida por el colegio, diciembre de 2026)
     El alumno solo puede solicitar la renovación si tiene pagado TODO el año
@@ -8,8 +8,12 @@ REGLA (decidida por el colegio, diciembre de 2026)
     Es más estricta que «estar al día» (finance.router._deuda_vencida), que
     solo mira lo vencido y la siguen usando los trámites y la vista de notas.
 
+    Solo cuentan los cargos que se le crearon: a quien se inscribió con las
+    clases empezadas se le crean las pensiones desde ese mes
+    (finance/cargos_anuales.py), así que no se le piden los meses anteriores.
+
 QUÉ CUENTA
-    * Todo lo vencido, sea de lo que sea y del año que sea (como antes).
+    * Todo lo vencido, sea de lo que sea, del año que cursa o de uno anterior.
     * Lo que aún no vence, si es un cargo del año que cursa: matrícula,
       vacante, módulos, pensiones y cobros manuales que venzan hasta el 31 de
       diciembre de ese año. Un cargo sin fecha de vencimiento también cuenta:
@@ -20,9 +24,14 @@ QUÉ NO CUENTA (mientras no haya vencido)
     * La inscripción de verano: es independiente de la del año regular.
     * Los cargos de otro año (la matrícula del año siguiente, por ejemplo).
 
+QUÉ NO CUENTA NUNCA
+    * Los cargos del año AL QUE se inscribe, ni vencidos: quien renueva tarde
+      para 2027 responde por 2026, no por lo que ya se le cobró de 2027.
+
 Lo usan la página del alumno, el envío de la solicitud, la lista de solicitudes
-del panel y su aprobación, para que todos digan lo mismo. La renovación manual
-no: es la vía para las excepciones.
+del panel, su aprobación y la renovación manual, para que todos digan lo mismo.
+Con deuda no se puede solicitar ni aprobar; solo renovar a mano, con el permiso
+«Renovar con deuda».
 
 No atrapa los errores de la base: los deja pasar para que quien llama NO dé por
 pagado algo que no se pudo revisar.
@@ -31,7 +40,7 @@ from __future__ import annotations
 
 import calendar
 import re
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from typing import Optional
 
@@ -72,8 +81,37 @@ def _es_de_otro_anio(concepto: Optional[str], id_anio_matricula: Optional[str],
     return bool(nombrados) and num is not None and min(nombrados) > num
 
 
-def revisar(db: Session, anios: dict[int, Optional[ac.AnioEscolar]]) -> dict[int, dict]:
+def _corte(anio: Optional[ac.AnioEscolar], destino: Optional[ac.AnioEscolar]) -> Optional[date]:
+    """Desde qué día lo vencido ya es del año al que se inscribe (y no cuenta)."""
+    num = _anio_calendario(destino)
+    if num is not None:
+        return date(num, 1, 1)
+    limite = _limite(anio)
+    return limite + timedelta(days=1) if limite else None
+
+
+def _es_del_destino(concepto: Optional[str], inicio_matricula: Optional[date], vence: Optional[date],
+                    corte: Optional[date]) -> bool:
+    """¿Este cargo es del año al que se inscribe (o de uno posterior)?
+
+    Se mira primero la matrícula a la que está atado, luego el año que nombra
+    y al final su vencimiento: la matrícula de 2027 pudo vencer en diciembre
+    de 2026, y una pensión de 2026 moverse a enero.
+    """
+    if corte is None:
+        return False
+    if inicio_matricula:
+        return inicio_matricula >= corte
+    nombrados = [int(x) for x in re.findall(r"\b(20\d{2})\b", concepto or "")]
+    if nombrados:
+        return min(nombrados) >= corte.year
+    return vence is not None and vence >= corte
+
+
+def revisar(db: Session, anios: dict[int, Optional[ac.AnioEscolar]],
+            destinos: Optional[dict[int, Optional[ac.AnioEscolar]]] = None) -> dict[int, dict]:
     """Lo que le falta pagar a cada alumno. `anios` = {id_alumno: año que cursa}.
+    `destinos` = {id_alumno: año al que se inscribe}; sin él, el siguiente.
 
     Sin año (o sin fechas) solo se cuenta lo vencido. Devuelve, por alumno:
       completo          no le falta nada
@@ -93,13 +131,15 @@ def revisar(db: Session, anios: dict[int, Optional[ac.AnioEscolar]]) -> dict[int
         return salida
     hoy = date.today()
     ids = list(anios)
+    cortes = {i: _corte(a, (destinos or {}).get(i)) for i, a in anios.items()}
 
     filas = (db.query(fi.Pago.id_pago, fi.Pago.id_alumno, fi.Pago.concepto, fi.Pago.monto,
                       fi.Pago.monto_total, fi.Pago.estado, fi.Pago.fecha_vencimiento,
                       fi.Pago.id_solicitud_tramite, fi.TipoPago.periodo_academico,
-                      en.Matricula.id_anio_escolar)
+                      en.Matricula.id_anio_escolar, ac.AnioEscolar.fecha_inicio)
              .outerjoin(fi.TipoPago, fi.TipoPago.id_tipo_pago == fi.Pago.id_tipo_pago)
              .outerjoin(en.Matricula, en.Matricula.id_matricula == fi.Pago.id_matricula)
+             .outerjoin(ac.AnioEscolar, ac.AnioEscolar.id_anio_escolar == en.Matricula.id_anio_escolar)
              .filter(fi.Pago.id_alumno.in_(ids), fi.Pago.estado.in_(["PENDIENTE", "VENCIDO"]))
              .order_by(fi.Pago.fecha_vencimiento.asc(), fi.Pago.id_pago.asc())
              .all())
@@ -114,7 +154,10 @@ def revisar(db: Session, anios: dict[int, Optional[ac.AnioEscolar]]) -> dict[int
     for f in filas:
         vence = f.fecha_vencimiento
         vencido = f.estado == "VENCIDO" or (vence is not None and vence < hoy)
-        if not vencido:
+        if vencido:
+            if _es_del_destino(f.concepto, f.fecha_inicio, vence, cortes[f.id_alumno]):
+                continue
+        else:
             anio = anios[f.id_alumno]
             limite = _limite(anio)
             if limite is None or (vence is not None and vence > limite):
@@ -175,12 +218,13 @@ def _avisar_pension_que_falta(db: Session, anios: dict, salida: dict) -> None:
             if i not in con_pension:
                 salida[i]["aviso_pension"] = (
                     f"No tiene pensión de {MESES[mes]} de {num} generada. Si está exonerado de pagos, "
-                    "regístralo antes de aprobar (Estudiantes → Editar → Exoneración de pagos) o se "
+                    "regístralo antes de renovarlo (Estudiantes → Editar → Exoneración de pagos) o se "
                     "le cobrará la matrícula completa. Si no, comprueba que pagó el año completo.")
 
 
-def revisar_uno(db: Session, id_alumno: int, anio: Optional[ac.AnioEscolar]) -> dict:
-    return revisar(db, {id_alumno: anio})[id_alumno]
+def revisar_uno(db: Session, id_alumno: int, anio: Optional[ac.AnioEscolar],
+                destino: Optional[ac.AnioEscolar] = None) -> dict:
+    return revisar(db, {id_alumno: anio}, {id_alumno: destino})[id_alumno]
 
 
 def mensaje_alumno(r: dict) -> str:
@@ -195,8 +239,8 @@ def mensaje_alumno(r: dict) -> str:
             f"pago{'s' if n != 1 else ''}{del_anio} por S/ {r['total']:,.2f}: {nombres}.")
 
 
-def mensaje_admin(r: dict) -> str:
+def resumen(r: dict) -> str:
+    """«3 pagos sin cancelar por S/ 900.00 (2 vencidos)»."""
     n, v = r["cantidad"], r["cantidad_vencida"]
-    return (f"El alumno tiene {n} pago{'s' if n != 1 else ''} sin cancelar por S/ {r['total']:,.2f}"
-            + (f" ({v} vencido{'s' if v != 1 else ''})" if v else "")
-            + ". Confirma si igual quieres aprobar su renovación.")
+    return (f"{n} pago{'s' if n != 1 else ''} sin cancelar por S/ {r['total']:,.2f}"
+            + (f" ({v} vencido{'s' if v != 1 else ''})" if v else ""))

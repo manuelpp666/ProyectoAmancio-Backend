@@ -49,8 +49,6 @@ class SolicitudMatriculaResponse(BaseModel):
 class DecisionRenovacion(BaseModel):
     aprobado: bool
     respuesta_admin: Optional[str] = None
-    # Aprobar aunque al alumno le falten pagos del año (la pantalla lo pide)
-    confirmar_deuda: bool = False
 
 
 class MatriculaBase(BaseModel):

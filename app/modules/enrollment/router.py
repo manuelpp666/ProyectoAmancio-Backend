@@ -15,7 +15,7 @@ from app.modules.virtual.traslado import trasladar_entregas
 from app.modules.users import models as users_models
 from app.modules.academic import models as academic_models
 from app.modules.finance import models as finance_models
-from app.core.util.permisos import exigir_permiso, tiene_permiso
+from app.core.util.permisos import CON_DEUDA, exigir_permiso, puede, tiene_permiso
 from sqlalchemy.exc import SQLAlchemyError
 from pydantic import BaseModel, Field
 import logging
@@ -207,7 +207,7 @@ def _info_renovacion(db: Session, id_usuario: int, bloquear: bool = False):
     # enseña el error con «Reintentar».
     id_alumno = alumno.id_alumno
     try:
-        pagos = deuda_renovacion.revisar_uno(db, id_alumno, sit["anio_origen"])
+        pagos = deuda_renovacion.revisar_uno(db, id_alumno, sit["anio_origen"], destino)
     except SQLAlchemyError as e:
         db.rollback()
         logger.error("No se pudieron revisar los pagos del alumno %s para renovar: %s",
@@ -427,6 +427,8 @@ def listar_solicitudes_renovacion(
             "id_solicitud_matricula": s.id_solicitud_matricula,
             "id_alumno": s.id_alumno,
             "alumno_nombre": f"{alumno.nombres} {alumno.apellidos}" if alumno else "—",
+            "alumno_nombres": alumno.nombres if alumno else None,
+            "alumno_apellidos": alumno.apellidos if alumno else None,
             "alumno_dni": alumno.dni if alumno else None,
             "anio_origen": s.id_anio_escolar_origen,
             "anio_destino": s.anio_destino,
@@ -449,12 +451,13 @@ def listar_solicitudes_renovacion(
             anios = {a.id_anio_escolar: a for a in db.query(academic_models.AnioEscolar).all()}
             # Por año de origen: un alumno podría tener dos solicitudes abiertas
             # de años distintos.
-            por_origen = {}
+            por_anios = {}
             for f in pendientes:
-                por_origen.setdefault(f["anio_origen"], []).append(f)
-            for origen, filas in por_origen.items():
+                por_anios.setdefault((f["anio_origen"], f["anio_destino"]), []).append(f)
+            for (origen, destino), filas in por_anios.items():
                 revisados = deuda_renovacion.revisar(
-                    db, {f["id_alumno"]: anios.get(origen) for f in filas})
+                    db, {f["id_alumno"]: anios.get(origen) for f in filas},
+                    {f["id_alumno"]: anios.get(destino) for f in filas})
                 for f in filas:
                     f["pagos"] = revisados[f["id_alumno"]]
         except SQLAlchemyError as e:
@@ -549,13 +552,13 @@ def decidir_solicitud_renovacion(
             )
 
         # Pagos del año de origen: pudo enviar la solicitud antes de esta regla,
-        # o habérsele creado un cargo después. Se puede aprobar igual, pero
-        # sabiéndolo (como en la renovación manual).
+        # habérsele creado un cargo después o extornado un pago. Con deuda solo
+        # se renueva a mano, que tiene su propio permiso.
         anio_origen_obj = db.query(academic_models.AnioEscolar).filter(
             academic_models.AnioEscolar.id_anio_escolar == solicitud.id_anio_escolar_origen
         ).first() if solicitud.id_anio_escolar_origen else None
         try:
-            pagos = deuda_renovacion.revisar_uno(db, solicitud.id_alumno, anio_origen_obj)
+            pagos = deuda_renovacion.revisar_uno(db, solicitud.id_alumno, anio_origen_obj, anio_destino_obj)
         except SQLAlchemyError as e:
             db.rollback()
             logger.error("No se pudieron revisar los pagos al aprobar la renovación %s: %s",
@@ -563,15 +566,13 @@ def decidir_solicitud_renovacion(
             raise HTTPException(status_code=503,
                                 detail="No se pudieron revisar los pagos del alumno. No se cambió nada; inténtalo de nuevo.")
         if not pagos["completo"]:
-            if not decision.confirmar_deuda:
-                db.rollback()
-                raise HTTPException(status_code=409, detail={
-                    "codigo": "DEUDA_POR_CONFIRMAR",
-                    "mensaje": deuda_renovacion.mensaje_admin(pagos),
-                    "pagos": pagos,
-                })
-            logger.info("Renovación %s aprobada por el usuario %s con %s pago(s) sin cancelar (S/ %.2f)",
-                        id_solicitud, current_user.get("id"), pagos["cantidad"], pagos["total"])
+            db.rollback()
+            raise HTTPException(status_code=409, detail={
+                "codigo": "DEUDA_SOLO_MANUAL",
+                "mensaje": (f"El alumno tiene {deuda_renovacion.resumen(pagos)}. Con deuda no se puede aprobar "
+                            "la solicitud: solo se acepta desde «Renovar manualmente»."),
+                "pagos": pagos,
+            })
 
         # Se le intenta dar el aula del mismo color en su grado nuevo. Si no
         # existe o está llena, queda en None y la asigna un administrador desde
@@ -987,7 +988,18 @@ def vista_previa_renovacion_manual(
         analisis = servicio_matricula.analizar_renovacion(db, id_alumno, id_anio_destino, id_grado, id_seccion)
     except ErrorMatricula as e:
         raise _http(e)
-    return servicio_matricula.serializar_analisis(analisis)
+    except SQLAlchemyError as e:
+        db.rollback()
+        logger.error("No se pudo preparar la renovación del alumno %s: %s",
+                     id_alumno, str(e).splitlines()[0][:200])
+        raise HTTPException(status_code=503,
+                            detail="No se pudieron revisar los datos y pagos del alumno. Inténtalo de nuevo.")
+    return {
+        **servicio_matricula.serializar_analisis(analisis),
+        # Lo dice el servidor y no la copia de permisos de la pantalla, que
+        # puede ser de antes de que se los cambiaran.
+        "puede_con_deuda": puede(db, current_user, "gestion_estudiantes", "renovaciones", CON_DEUDA),
+    }
 
 
 class RenovacionManualRequest(BaseModel):
@@ -996,13 +1008,14 @@ class RenovacionManualRequest(BaseModel):
     # Opcionales: sin ellos se usan el grado calculado y la sección heredada.
     id_grado: Optional[int] = None
     id_seccion: Optional[int] = None
-    # Si tiene cuotas vencidas, hay que confirmarlo (409 DEUDA_POR_CONFIRMAR si no).
+    # Si le faltan pagos hay que confirmarlo (409 DEUDA_POR_CONFIRMAR si no) y
+    # tener el permiso «Renovar con deuda» (403 DEUDA_SIN_PERMISO si no).
     confirmar_deuda: bool = False
     comentario: Optional[str] = Field(None, max_length=500)
 
 
 @router.post("/renovacion-manual", status_code=status.HTTP_201_CREATED,
-             dependencies=[Depends(requiere_permiso("gestion_estudiantes", "renovaciones", "editar"))])
+             dependencies=[Depends(requiere_permiso("gestion_estudiantes", "renovaciones", "agregar"))])
 def renovar_matricula_manual(
     datos: RenovacionManualRequest,
     db: Session = Depends(get_db),
@@ -1017,7 +1030,8 @@ def renovar_matricula_manual(
     try:
         resultado = servicio_matricula.renovar(
             db, datos.id_alumno, datos.id_anio_destino, datos.id_grado, datos.id_seccion,
-            datos.confirmar_deuda, datos.comentario)
+            datos.confirmar_deuda, datos.comentario,
+            puede_con_deuda=puede(db, current_user, "gestion_estudiantes", "renovaciones", CON_DEUDA))
         db.commit()
     except ErrorMatricula as e:
         db.rollback()
@@ -1031,7 +1045,8 @@ def renovar_matricula_manual(
 
     logger.info("Renovación manual por el usuario %s: alumno %s → %s, %s%s",
                 current_user.get("id"), datos.id_alumno, resultado["anio"], resultado["grado"],
-                " (con deuda confirmada)" if datos.confirmar_deuda else "")
+                f" CON DEUDA: {deuda_renovacion.resumen(resultado['deuda'])}"
+                if not resultado["deuda"]["completo"] else "")
     return {
         "mensaje": (f"{resultado['alumno']} quedó matriculado en {resultado['anio']}, "
                     f"{resultado['grado']}" + (f" «{resultado['seccion']}»" if resultado["seccion"] else

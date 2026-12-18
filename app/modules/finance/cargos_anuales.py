@@ -24,6 +24,14 @@ enteraba. Ahora todas esas vías llaman a este módulo.
     criterio: no se genera nada y se dice por qué. Antes se le cargaban las
     pensiones de otro año.
 
+¿DESDE QUÉ MES?
+    Desde el mes en que se le inscribió (`matricula.fecha_matricula`), no desde
+    marzo: a quien entra o renueva en octubre se le crean octubre, noviembre y
+    diciembre. Cuenta cuándo se inscribió y no cuándo paga, así que quien se
+    inscribió antes de empezar las clases debe el año completo aunque pague la
+    matrícula tarde. Los módulos se cobran siempre los dos.
+    A quien entra tarde, lo que nacería vencido se le da con DIAS_GRACIA días.
+
 ALUMNOS EXONERADOS (finance/exoneracion_pago.py)
     Con el 100 % no se crea nada; con un porcentaje menor, las pensiones y los
     módulos nacen ya con el descuento.
@@ -45,7 +53,7 @@ from __future__ import annotations
 import calendar
 import logging
 import re
-from datetime import date
+from datetime import date, timedelta
 from typing import Optional
 
 from sqlalchemy import extract
@@ -57,6 +65,10 @@ from app.modules.enrollment import models as enrollment_models
 from app.modules.finance import exoneracion_pago, models, vencimientos
 
 logger = logging.getLogger("cargos_anuales")
+
+# Para pagar lo que ya habría vencido cuando entra un alumno con las clases
+# empezadas (los mismos que la matrícula: servicio_matricula.DIAS_GRACIA_COBRO).
+DIAS_GRACIA = 7
 
 NOMBRES_MES = ["", "ENERO", "FEBRERO", "MARZO", "ABRIL", "MAYO", "JUNIO",
                "JULIO", "AGOSTO", "SEPTIEMBRE", "OCTUBRE", "NOVIEMBRE", "DICIEMBRE"]
@@ -153,7 +165,38 @@ def _resolver_anio(db: Session, pago: "models.Pago") -> tuple[Optional[academic_
     return activo, (mat.id_matricula if mat else None), None
 
 
-def _reservar(ocupados: set, fecha: date) -> date:
+def _inscrito_desde(db: Session, id_alumno: int, anio: academic_models.AnioEscolar,
+                    id_matricula: Optional[int]) -> Optional[date]:
+    """El mes (día 1) en que se inscribió, si fue con las clases ya empezadas.
+
+    None: se inscribió a tiempo, o no se sabe cuándo; le toca el año completo.
+    """
+    Mat = enrollment_models.Matricula
+    q = db.query(Mat.id_matricula, Mat.fecha_matricula)
+    q = (q.filter(Mat.id_matricula == id_matricula) if id_matricula else
+         q.filter(Mat.id_alumno == id_alumno, Mat.id_anio_escolar == anio.id_anio_escolar))
+    fila = q.order_by(Mat.id_matricula.desc()).first()
+    if not fila or not fila.fecha_matricula:
+        logger.warning("El alumno %s no tiene fecha de inscripción en %s: se le crean las pensiones del año completo",
+                       id_alumno, anio.id_anio_escolar)
+        return None
+    mes = fila.fecha_matricula.date().replace(day=1)
+    return mes if mes > anio.fecha_inicio.replace(day=1) else None
+
+
+def _reservar(ocupados: set, fecha: date, gracia: bool = False) -> date:
+    """El día que le toca, o el siguiente libre. Con `gracia` (entró tarde), lo
+    que ya pasó se corre a dentro de DIAS_GRACIA días, sin salir de su año: por
+    él se sabe de qué año es un módulo."""
+    hoy = date.today()
+    if gracia and fecha < hoy <= date(fecha.year, 12, 31):
+        fin = date(fecha.year, 12, 31)
+        fecha = min(hoy + timedelta(days=DIAS_GRACIA), fin)
+        libre = vencimientos.siguiente_libre(fecha, ocupados)
+        if libre > fin:
+            libre = vencimientos.anterior_libre(fin, ocupados, no_antes_de=hoy)
+        ocupados.add(libre)
+        return libre
     libre = vencimientos.siguiente_libre(fecha, ocupados)
     ocupados.add(libre)
     return libre
@@ -174,7 +217,8 @@ def generar_cargos_del_anio(db: Session, id_alumno: int, anio: academic_models.A
     pct = exoneracion_pago.porcentaje(db, id_alumno)
     # sin_plantilla: no hay ninguna pensión activa (y bien configurada) en
     # Tipos de Pagos, así que no se pudo crear ninguna. Hay que avisarlo.
-    creadas = {"pensiones": 0, "modulos": 0, "sin_plantilla": True, "exoneracion": float(pct)}
+    # desde: el mes de su primera pensión, si se inscribió con las clases empezadas.
+    creadas = {"pensiones": 0, "modulos": 0, "sin_plantilla": True, "exoneracion": float(pct), "desde": None}
     if exoneracion_pago.es_total(pct):
         return {**creadas, "sin_plantilla": False}
     # Lo añadido en esta misma llamada todavía no está en la base (la sesión
@@ -185,7 +229,11 @@ def generar_cargos_del_anio(db: Session, id_alumno: int, anio: academic_models.A
     # alumno el mismo día, así que una nueva que caiga ahí se corre al siguiente.
     ocupados = vencimientos.dias_ocupados(db, id_alumno)
 
-    # --- PENSIONES: una por cada mes del año escolar ---
+    tarde = _inscrito_desde(db, id_alumno, anio, id_matricula)
+    if tarde:
+        creadas["desde"] = NOMBRES_MES[tarde.month].lower()
+
+    # --- PENSIONES: una por cada mes del año escolar desde que se inscribió ---
     plantillas_pension = db.query(models.TipoPago).filter(
         models.TipoPago.categoria == 'PENSION',
         models.TipoPago.activo == True,  # noqa: E712
@@ -200,7 +248,7 @@ def generar_cargos_del_anio(db: Session, id_alumno: int, anio: academic_models.A
         creadas["sin_plantilla"] = False
         importe = exoneracion_pago.aplicar(plantilla.costo, pct)
 
-        fecha_iter = anio.fecha_inicio.replace(day=1)
+        fecha_iter = tarde or anio.fecha_inicio.replace(day=1)
         fin = anio.fecha_fin.replace(day=1)
         while fecha_iter <= fin:
             mes, a = fecha_iter.month, fecha_iter.year
@@ -222,7 +270,7 @@ def generar_cargos_del_anio(db: Session, id_alumno: int, anio: academic_models.A
                     mora=0,
                     monto_total=importe,
                     estado="PENDIENTE",
-                    fecha_vencimiento=_reservar(ocupados, date(a, mes, min(dia_venc, ultimo_dia))),
+                    fecha_vencimiento=_reservar(ocupados, date(a, mes, min(dia_venc, ultimo_dia)), bool(tarde)),
                 ))
                 creadas["pensiones"] += 1
 
@@ -260,7 +308,7 @@ def generar_cargos_del_anio(db: Session, id_alumno: int, anio: academic_models.A
                 mora=0,
                 monto_total=importe,
                 estado="PENDIENTE",
-                fecha_vencimiento=_reservar(ocupados, fecha_venc),
+                fecha_vencimiento=_reservar(ocupados, fecha_venc, bool(tarde)),
             ))
             creadas["modulos"] += 1
 
@@ -452,7 +500,8 @@ def describir(resultado: Optional[dict]) -> Optional[str]:
         return f"Ya tenía creadas sus pensiones y módulos del año {resultado['anio']}."
     descuento = (f", con {exoneracion_pago.texto(resultado['exoneracion'])} de descuento"
                  if resultado.get("exoneracion") else "")
-    return (f"Pensiones del año {resultado['anio']} generadas "
+    desde = f" desde {resultado['desde']}, cuando se inscribió," if resultado.get("desde") else ""
+    return (f"Pensiones del año {resultado['anio']}{desde} generadas "
             f"({resultado['pensiones']} nuevas, {resultado['modulos']} módulos{descuento}).")
 
 

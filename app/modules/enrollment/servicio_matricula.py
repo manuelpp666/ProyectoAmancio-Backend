@@ -27,6 +27,7 @@ from typing import Optional
 from sqlalchemy.orm import Session, joinedload
 
 from app.modules.academic import models as ac
+from app.modules.enrollment import deuda_renovacion
 from app.modules.enrollment import models as en
 from app.modules.finance import exoneracion_pago
 from app.modules.finance import models as fi
@@ -740,9 +741,14 @@ def analizar_renovacion(db: Session, id_alumno: int, id_anio_destino: str,
         if not seccion:
             avisos.append("Quedará sin sección: asígnala después en «Asignación de Estudiantes».")
 
-    # Deuda vencida: se avisa y el administrador decide
-    from app.modules.finance.router import _deuda_vencida
-    deuda = _deuda_vencida(db, id_alumno)
+    # Lo que le falta pagar hasta el año de origen: la misma regla que las
+    # solicitudes. Con deuda solo renueva quien tiene el permiso.
+    deuda = deuda_renovacion.revisar_uno(db, id_alumno, origen.anio_escolar if origen else None, destino)
+    if deuda["aviso_pension"] and not bloqueo:
+        avisos.append(deuda["aviso_pension"])
+    if destino.fecha_inicio and destino.fecha_inicio.replace(day=1) < date.today().replace(day=1):
+        avisos.append(f"Las clases de {destino.id_anio_escolar} ya empezaron: al pagar la matrícula se le crearán "
+                      f"las pensiones desde {deuda_renovacion.MESES[date.today().month]} y sus módulos.")
 
     estado_insc = estado_inscripcion(destino)
     if estado_insc != "ABIERTA":
@@ -794,8 +800,7 @@ def serializar_analisis(a: dict) -> dict:
         "condicion": a["condicion"],
         "seccion": None if not seccion else {"id_seccion": seccion.id_seccion, "nombre": seccion.nombre,
                                              "heredada": a["seccion_heredada"]},
-        "deuda": {"al_dia": a["deuda"]["al_dia"], "cuotas_vencidas": a["deuda"]["cuotas_vencidas"],
-                  "monto_vencido": a["deuda"]["monto_vencido"]},
+        "deuda": {k: a["deuda"][k] for k in ("completo", "cantidad", "total", "cantidad_vencida", "cargos")},
         "avisos": a["avisos"],
         "cobro": a.get("cobro"),
         "bloqueo": a["bloqueo"],
@@ -805,8 +810,11 @@ def serializar_analisis(a: dict) -> dict:
 
 def renovar(db: Session, id_alumno: int, id_anio_destino: str, id_grado: Optional[int],
             id_seccion: Optional[int], confirmar_deuda: bool,
-            comentario: Optional[str] = None) -> dict:
+            comentario: Optional[str] = None, puede_con_deuda: bool = False) -> dict:
     """Crea la matrícula del año destino y deja la renovación como APROBADA.
+
+    Si le faltan pagos hace falta el permiso (`puede_con_deuda`) y además
+    confirmarlo. Se revisan aquí otra vez: pudieron cambiar desde la vista previa.
 
     Bloquea la fila del alumno: dos clics seguidos, o dos administradores a la
     vez, no pueden crear dos matrículas (la tabla no tiene índice único).
@@ -817,13 +825,15 @@ def renovar(db: Session, id_alumno: int, id_anio_destino: str, id_grado: Optiona
     if not a["grado"]:
         raise ErrorMatricula("No se pudo determinar el grado: elígelo a mano.", status=409)
     deuda = a["deuda"]
-    if not deuda["al_dia"] and not confirmar_deuda:
-        n = deuda["cuotas_vencidas"]
-        raise ErrorMatricula(
-            f"Tiene {n} cuota{'s' if n != 1 else ''} vencida{'s' if n != 1 else ''} por "
-            f"S/ {deuda['monto_vencido']:,.2f}. Confirma si igual quieres renovarlo.",
-            status=409, codigo="DEUDA_POR_CONFIRMAR",
-            extra={"cuotas_vencidas": n, "monto_vencido": deuda["monto_vencido"]})
+    if not deuda["completo"]:
+        debe = f"Tiene {deuda_renovacion.resumen(deuda)}. "
+        if not puede_con_deuda:
+            raise ErrorMatricula(
+                debe + "No tienes permiso para renovar alumnos con deuda: pídeselo a quien administra "
+                "los permisos del panel. No se cambió nada.", status=403, codigo="DEUDA_SIN_PERMISO")
+        if not confirmar_deuda:
+            raise ErrorMatricula(debe + "Confirma si igual quieres renovarlo.",
+                                 status=409, codigo="DEUDA_POR_CONFIRMAR")
 
     destino, origen, grado, seccion = a["destino"], a["origen"], a["grado"], a["seccion"]
     matricula = en.Matricula(
@@ -840,8 +850,8 @@ def renovar(db: Session, id_alumno: int, id_anio_destino: str, id_grado: Optiona
 
     nota = (comentario or "").strip()[:500]
     respuesta = "Renovación registrada manualmente por la administración."
-    if not deuda["al_dia"]:
-        respuesta += f" Se renovó con {deuda['cuotas_vencidas']} cuota(s) vencida(s)."
+    if not deuda["completo"]:
+        respuesta += f" Se renovó con {deuda_renovacion.resumen(deuda)}."
     solicitud = a["solicitud_pendiente"]
     if solicitud:
         solicitud.estado = "APROBADA"
@@ -867,6 +877,7 @@ def renovar(db: Session, id_alumno: int, id_anio_destino: str, id_grado: Optiona
         "seccion": seccion.nombre if seccion else None,
         "condicion": a["condicion"],
         "id_solicitud": solicitud.id_solicitud_matricula,
+        "deuda": {k: deuda[k] for k in ("completo", "cantidad", "total", "cantidad_vencida")},
         "alumno": f"{a['alumno'].nombres} {a['alumno'].apellidos}",
         # None: está exonerado del todo y no se le cobra.
         "cobro": None if cobro is None else {

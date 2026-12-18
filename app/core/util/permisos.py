@@ -37,6 +37,10 @@ from app.core.util.security import get_current_user
 from app.db.database import get_db
 
 ACCIONES = ("agregar", "editar", "eliminar")
+# Acción propia de «Renovaciones de Matrícula»: renovar a mano a quien debe.
+# Aparte de ACCIONES para que no aparezca en las pestañas que las llevan todas.
+CON_DEUDA = "con_deuda"
+TODAS_LAS_ACCIONES = ACCIONES + (CON_DEUDA,)
 
 
 def _pestana(*acciones: str):
@@ -52,9 +56,10 @@ CATALOGO = {
     "gestion_estudiantes": {
         "estudiantes": _pestana("agregar", "editar", "eliminar"),
         "postulantes": _pestana("editar"),
-        # editar = confirmar (aprobar, rechazar, renovar a mano);
+        # editar = confirmar (aprobar o rechazar solicitudes); agregar = renovar
+        # a mano; con_deuda = renovar a mano a quien debe (necesita agregar);
         # eliminar = deshacer una renovación ya aprobada.
-        "renovaciones": _pestana("editar", "eliminar"),
+        "renovaciones": _pestana("editar", "agregar", CON_DEUDA, "eliminar"),
         "verano": _pestana("editar"),
         # Las notas en sí solo se leen; «editar» es encender o apagar si los
         # alumnos las ven en su campus (core/util/visibilidad_notas.py).
@@ -125,7 +130,20 @@ HEREDADOS = {
 ACCIONES_HEREDADAS = {
     # «Deshacer renovaciones» empieza como «Confirmar renovaciones».
     ("gestion_estudiantes", "renovaciones", "eliminar"): "editar",
+    # «Renovar manualmente» iba incluido en «Confirmar renovaciones».
+    ("gestion_estudiantes", "renovaciones", "agregar"): "editar",
 }
+
+# Acciones delicadas que nadie recibe sin que se las marquen: al revés que el
+# resto, lo no configurado es un NO (tampoco las trae un administrador nuevo).
+# Espejo de SOLO_SI_SE_MARCA en src/config/permisos.ts.
+SOLO_SI_SE_MARCA = (
+    ("gestion_estudiantes", "renovaciones", CON_DEUDA),
+)
+
+# Acciones que no valen sin otra de su misma pestaña.
+# Espejo de ACCION_REQUIERE en src/config/permisos.ts.
+ACCION_REQUIERE = {CON_DEUDA: "agregar"}
 
 # Nombres para los mensajes de error: lo que el administrador ve en pantalla.
 ETIQUETAS = {
@@ -168,7 +186,8 @@ ETIQUETAS = {
     "notificaciones": "Notificaciones",
 }
 
-VERBOS = {"agregar": "agregar", "editar": "editar", "eliminar": "eliminar", "ver": "entrar"}
+VERBOS = {"agregar": "agregar", "editar": "editar", "eliminar": "eliminar", "ver": "entrar",
+          CON_DEUDA: "renovar alumnos con deuda"}
 
 # Pestañas cuyas casillas tienen nombre propio en el panel (`nombresAcciones`
 # en src/config/permisos.ts). El aviso de rechazo usa el mismo nombre que ve
@@ -187,6 +206,8 @@ VERBOS_POR_PESTANA = {
     },
     "gestion_estudiantes.renovaciones": {
         "editar": "confirmar renovaciones",
+        "agregar": "renovar manualmente",
+        CON_DEUDA: "renovar alumnos con deuda",
         "eliminar": "deshacer renovaciones",
     },
 }
@@ -200,8 +221,9 @@ def _copiar(plantilla, valor: bool):
 
 
 def permisos_completos() -> dict:
-    """Todo activado: lo que recibe un administrador recién creado."""
-    return _copiar(CATALOGO, True)
+    """Lo que recibe un administrador recién creado: todo activado, menos lo
+    que hay que marcar a propósito (SOLO_SI_SE_MARCA)."""
+    return normalizar({})
 
 
 def normalizar(permisos, plantilla=None) -> dict:
@@ -244,12 +266,22 @@ def normalizar(permisos, plantilla=None) -> dict:
             guardada = rama.get(pestana) if isinstance(rama, dict) else None
             if isinstance(guardada, dict) and accion not in guardada:
                 salida[modulo][pestana][accion] = salida[modulo][pestana][origen]
+        for modulo, pestana, accion in SOLO_SI_SE_MARCA:
+            rama = guardado.get(modulo)
+            guardada = rama.get(pestana) if isinstance(rama, dict) else None
+            salida[modulo][pestana][accion] = isinstance(guardada, dict) and guardada.get(accion) is True
+
+        for pestanas in salida.values():
+            for acciones in (pestanas.values() if isinstance(pestanas, dict) else ()):
+                for accion, requisito in ACCION_REQUIERE.items():
+                    if isinstance(acciones, dict) and accion in acciones and not acciones.get(requisito):
+                        acciones[accion] = False
 
     # Sin «ver» no hay acciones: una acción marcada en una pestaña cerrada no
     # vale nada, y así no queda un permiso escondido que nadie ve en pantalla.
     for clave, valor in salida.items():
         if isinstance(valor, dict) and valor.get("ver") is False:
-            for accion in ACCIONES:
+            for accion in TODAS_LAS_ACCIONES:
                 if accion in valor:
                     valor[accion] = False
     return salida
@@ -280,7 +312,7 @@ def tiene_permiso(permisos, *ruta: str) -> bool:
         if not isinstance(actual, dict) or clave not in actual:
             return False
         # Una acción exige también poder entrar a la pestaña.
-        if clave in ACCIONES and actual.get("ver") is False:
+        if clave in TODAS_LAS_ACCIONES and actual.get("ver") is False:
             return False
         actual = actual[clave]
 
@@ -292,7 +324,7 @@ def tiene_permiso(permisos, *ruta: str) -> bool:
 
 
 def _mensaje(ruta) -> str:
-    accion = ruta[-1] if ruta and ruta[-1] in ACCIONES else None
+    accion = ruta[-1] if ruta and ruta[-1] in TODAS_LAS_ACCIONES else None
     lugar = ruta[:-1] if accion else ruta
     etiqueta = None
     for i in range(len(lugar), 0, -1):
@@ -309,22 +341,25 @@ def _mensaje(ruta) -> str:
             "Pídeselo a quien administra los permisos del panel.")
 
 
-def exigir_permiso(db: Session, current_user: dict, *ruta: str) -> None:
-    """Lanza 403 si el ADMIN de la sesión no tiene ese permiso.
-
-    A los demás roles no los toca. La cuenta ADMIN sin ficha de administrador
-    no tiene permisos (la pantalla ya no le enseñaba nada), así que tampoco
-    puede escribir.
+def puede(db: Session, current_user: dict, *ruta: str) -> bool:
+    """¿La sesión tiene ese permiso? A los demás roles no los limita. La cuenta
+    ADMIN sin ficha de administrador no tiene permisos (la pantalla ya no le
+    enseñaba nada), así que tampoco puede escribir.
     """
     if current_user.get("rol") != "ADMIN":
-        return
+        return True
     # Import aquí para no crear una dependencia circular entre módulos.
     from app.modules.personal.models import Administrador
 
     admin = db.query(Administrador).filter(
         Administrador.id_usuario == current_user.get("id")
     ).first()
-    if not admin or not tiene_permiso(admin.permisos, *ruta):
+    return bool(admin) and tiene_permiso(admin.permisos, *ruta)
+
+
+def exigir_permiso(db: Session, current_user: dict, *ruta: str) -> None:
+    """Lanza 403 si el ADMIN de la sesión no tiene ese permiso."""
+    if not puede(db, current_user, *ruta):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_mensaje(ruta))
 
 
