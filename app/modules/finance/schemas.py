@@ -204,7 +204,7 @@ class DictamenSolicitud(BaseModel):
     respuesta_administrativa: Optional[str] = None
 
 class TipoPagoBase(BaseModel):
-    categoria: str = 'OTRO' # Puede ser: 'VACANTE', 'MATRICULA', 'PENSION', 'OTRO'
+    categoria: str = 'OTRO' # Puede ser: 'VACANTE', 'MATRICULA', 'PENSION', 'MODULO', 'RECUPERACION', 'OTRO'
     nombre: str
     costo: Decimal
     fecha_inicio: str

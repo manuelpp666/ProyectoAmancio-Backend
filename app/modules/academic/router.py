@@ -288,12 +288,12 @@ def editar_anio(anio_id: str, datos: EditarAnioRequest, background_tasks: Backgr
     # Antes se ponía directamente y acortar un año en curso lo apagaba sin
     # cerrarlo (sin evaluación ni registro).
 
-    revertido = None
+    revertido, apuntes = None, []
     try:
         if registro is not None:
-            revertido = cierre.revertir(db, registro, current_user.get("id"))
+            revertido = cierre.revertir(db, registro, current_user.get("id"), current_user, apuntes)
         db.commit()
-    except ValueError as e:  # registro dañado
+    except ValueError as e:  # registro dañado, o ya hay exámenes de recuperación pagados
         db.rollback()
         raise HTTPException(status_code=409, detail=str(e))
     except SQLAlchemyError:
@@ -302,6 +302,9 @@ def editar_anio(anio_id: str, datos: EditarAnioRequest, background_tasks: Backgr
         raise HTTPException(status_code=503, detail=(
             "No se pudo guardar en la base de datos. No se cambió nada (ni las fechas ni el cierre); "
             "inténtalo de nuevo en un momento."))
+    if apuntes:
+        from app.modules.finance import ajustes
+        ajustes.anotar(*apuntes)
 
     consultas.olvidar_anio_activo()
     actualizar_estado_anios(db, background_tasks)

@@ -1189,11 +1189,48 @@ def obtener_resumen_docente(id_usuario: int, db: Session = Depends(get_db), curr
 
 TOPE_ENTREGAS_DOCENTE = 5
 TOPE_NOTAS_ALUMNO = 3
-TOPE_EVALUACIONES = 2
 TOPE_CONDUCTA = 5
 TOPE_CITAS = 5
 TOPE_EVENTOS = 3
 TOPE_MENSAJES = 10
+
+
+def _notificaciones_academicas(db: Session, current_user: dict, id_alumno: int = None, cfg=None) -> list:
+    """Sus áreas por recuperar, o que repite. La usan la lista y el contador de
+    la campanita, para que digan lo mismo, y también cuando no hay año activo:
+    al cerrar el año, que es cuando sale este aviso, casi nunca lo hay."""
+    if current_user.get("rol") != "ALUMNO" or not notif.activa("ALUMNO.academico", cfg or notif.configuracion()):
+        return []
+    if id_alumno is None:
+        id_alumno = db.query(models_al.Alumno.id_alumno).filter(
+            models_al.Alumno.id_usuario == current_user.get("id")).scalar()
+    return [{"tipo": "academico", "mensaje": mensaje, "fecha": fecha.isoformat() if fecha else None}
+            for mensaje, fecha in (_avisos_academicos(db, id_alumno) if id_alumno else [])]
+
+
+def _avisos_academicos(db: Session, id_alumno: int) -> list:
+    """[(mensaje, fecha)] de la última evaluación de fin de año."""
+    from app.modules.nivelacion import service as nivelacion
+    from app.modules.verano.models import EvaluacionFinal
+
+    AE = models_ac.AnioEscolar
+    ultima = (db.query(EvaluacionFinal.id_anio_escolar, EvaluacionFinal.resultado, EvaluacionFinal.fecha,
+                       AE.fecha_inicio)
+              .join(AE, AE.id_anio_escolar == EvaluacionFinal.id_anio_escolar)
+              .filter(EvaluacionFinal.id_alumno == id_alumno)
+              .order_by(AE.fecha_inicio.desc(), EvaluacionFinal.id.desc()).first())
+    if not ultima or ultima.resultado == nivelacion.PROMOVIDO:
+        return []
+    situacion = nivelacion.situacion_de(db, id_alumno, ultima.id_anio_escolar)
+    mensaje = nivelacion.aviso_alumno(situacion)
+    if mensaje and situacion["situacion"] != nivelacion.EN_NIVELACION and ultima.fecha_inicio:
+        # Repite o pasó condicionado: ya matriculado en otro año, es asunto resuelto.
+        if (db.query(models_en.Matricula.id_matricula)
+                .join(AE, AE.id_anio_escolar == models_en.Matricula.id_anio_escolar)
+                .filter(models_en.Matricula.id_alumno == id_alumno, AE.tipo == "REGULAR",
+                        AE.fecha_inicio > ultima.fecha_inicio).first()):
+            return []
+    return [(mensaje, ultima.fecha)] if mensaje else []
 
 
 def _q_reportes_conducta(db: Session, id_alumno: int, ae):
@@ -1282,7 +1319,7 @@ def obtener_notificaciones(id_usuario: int, db: Session = Depends(get_db), curre
     # 1. Obtener año activo
     anio_activo = db.query(models_ac.AnioEscolar).filter(models_ac.AnioEscolar.activo == True).first()
     if not anio_activo:
-        return {"notificaciones": []}
+        return {"notificaciones": _notificaciones_academicas(db, current_user)}
     
     notificaciones = []
     hoy = datetime.now()
@@ -1343,24 +1380,7 @@ def obtener_notificaciones(id_usuario: int, db: Session = Depends(get_db), curre
 
     # --- Situación académica (nivelación / repitencia) ---
     if alumno and notif.activa("ALUMNO.academico", cfg):
-        from app.modules.verano import models as models_verano
-        evals = db.query(models_verano.EvaluacionFinal).filter(
-            models_verano.EvaluacionFinal.id_alumno == alumno.id_alumno,
-            models_verano.EvaluacionFinal.resultado != "PROMOVIDO"
-        ).order_by(models_verano.EvaluacionFinal.fecha.desc()).limit(TOPE_EVALUACIONES).all()
-        for ev in evals:
-            if ev.resultado == "REPITE":
-                msg = "Repetirás el año académico por desaprobar 4 o más cursos."
-            elif ev.resultado == "REQUIERE_NIVELACION":
-                msg = (f"Tienes {ev.total_desaprobados} curso(s) desaprobado(s). "
-                       "Puedes nivelarlos en el verano desde el apartado de Matrícula.")
-            else:
-                continue
-            notificaciones.append({
-                "tipo": "academico",
-                "mensaje": msg,
-                "fecha": ev.fecha.isoformat() if ev.fecha else None
-            })
+        notificaciones += _notificaciones_academicas(db, current_user, alumno.id_alumno, cfg)
 
     # --- Reportes de conducta ---
     # El alumno se entera por aquí de cada falta que le registran el
@@ -1477,7 +1497,7 @@ def contador_notificaciones(id_usuario: int, db: Session = Depends(get_db), curr
     # usuarios cada minuto para leer siempre la misma fila.
     id_anio_activo = consultas_ac.id_anio_activo(db)
     if not id_anio_activo:
-        return {"total": 0}
+        return {"total": len(_notificaciones_academicas(db, current_user))}
 
     total = 0
     rol = current_user.get("rol")
@@ -1528,13 +1548,9 @@ def contador_notificaciones(id_usuario: int, db: Session = Depends(get_db), curr
         if notif.activa("ALUMNO.inscripcion", cfg):
             total += len(_anios_inscripcion_abierta(db, alumno.id_alumno))
 
-        # Situación académica (nivelación / repitencia), tope 2
+        # Situación académica (nivelación / repitencia)
         if notif.activa("ALUMNO.academico", cfg):
-            from app.modules.verano import models as models_verano
-            total += min(db.query(models_verano.EvaluacionFinal).filter(
-                models_verano.EvaluacionFinal.id_alumno == alumno.id_alumno,
-                models_verano.EvaluacionFinal.resultado != "PROMOVIDO"
-            ).count(), TOPE_EVALUACIONES)
+            total += len(_notificaciones_academicas(db, current_user, alumno.id_alumno, cfg))
 
     # --- C. EVENTOS (todos para ADMIN, próximos 3 para el resto) ---
     q_eventos = db.query(models_web.Evento).filter(models_web.Evento.activo == True)

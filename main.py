@@ -86,6 +86,7 @@ from app.modules.multimedia import router as multimedia_router
 from app.modules.recuperacion import router as recuperacion_router
 from app.modules.notificaciones import router as notificaciones_router
 from app.modules.reportes import router as reportes_router
+from app.modules.nivelacion import router as nivelacion_router
 from app.core.util import media as media_util
 from app.core.socket_manager import socket_manager
 from app.core import socket_manager as socket_manager_mod
@@ -249,6 +250,7 @@ app.include_router(multimedia_router.router)
 app.include_router(recuperacion_router.router)
 app.include_router(notificaciones_router.router)
 app.include_router(reportes_router.router)
+app.include_router(nivelacion_router.router)
 
 @app.websocket("/ws/{user_id}")
 async def websocket_endpoint(websocket: WebSocket, user_id: int):

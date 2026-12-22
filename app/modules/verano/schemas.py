@@ -21,7 +21,7 @@ class PostulanteVeranoExterno(BaseModel):
 class InscripcionVeranoInterno(BaseModel):
     id_usuario: int
     id_anio_escolar: str
-    modalidad: str                  # CURSOS / TALLER / CURSOS_Y_TALLER / NIVELACION
+    modalidad: str                  # CURSOS / TALLER / CURSOS_Y_TALLER
     cursos_ids: List[int] = []
     talleres_ids: List[int] = []
 

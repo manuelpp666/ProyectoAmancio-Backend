@@ -16,14 +16,22 @@ from app.modules.users import models as users_models
 from app.modules.academic import models as academic_models
 from app.modules.finance import models as finance_models
 from app.core.util.errores_bd import avisar_si_falla_la_base
-from app.core.util.permisos import CON_DEUDA, exigir_permiso, puede, tiene_permiso
+from app.core.util.permisos import (CON_DEUDA, CONDICIONADA, REPITENTES, exigir_permiso, puede,
+                                    tiene_permiso)
 from sqlalchemy.exc import SQLAlchemyError
 from pydantic import BaseModel, Field
 import logging
 from . import servicio_matricula, deuda_renovacion
 from .servicio_matricula import ErrorMatricula
+from app.modules.nivelacion import service as nivelacion
 
 logger = logging.getLogger("matricula")
+
+
+def _permisos_condicion(db: Session, current_user: dict) -> tuple:
+    """Cuáles de «Aprobar matrícula condicionada» y «Renovar a quien repite» tiene."""
+    return tuple(p for p in (CONDICIONADA, REPITENTES)
+                 if puede(db, current_user, "gestion_estudiantes", "renovaciones", p))
 
 # CAMBIO CLAVE: Prefijo "/enrollment" para coincidir con el frontend
 router = APIRouter(prefix="/enrollment", tags=["Matrícula"])
@@ -181,6 +189,9 @@ def _info_renovacion(db: Session, id_usuario: int, bloquear: bool = False):
 
     # Grado destino: la misma regla que usa la aprobación (repite → mismo grado).
     calc = servicio_matricula.calcular_destino(db, alumno.id_alumno, origen)
+    # En nivelación, con áreas sin recuperar o si repite, se renueva en el colegio.
+    situacion = calc["situacion"]
+    solo_en_el_colegio = bool(situacion) and situacion["situacion"] in nivelacion.SOLO_EN_EL_COLEGIO
     requiere_reincorporacion = sit["requiere_reincorporacion"]
     grado_destino = calc["grado"] if origen and not requiere_reincorporacion else None
     egresa = bool(origen and not requiere_reincorporacion and calc["egresa"])
@@ -227,6 +238,8 @@ def _info_renovacion(db: Session, id_usuario: int, bloquear: bool = False):
         "egresa": egresa,
         "repite": bool(origen and calc["repite"]),
         "condicion_academica": calc["evaluacion"],
+        "situacion": situacion,
+        "solo_en_el_colegio": solo_en_el_colegio,
         "ya_matriculado_destino": ya_matriculado_destino,
         "solicitudes": solicitudes,
         "solicitud_en_curso": solicitud_en_curso,
@@ -244,7 +257,28 @@ def _info_renovacion(db: Session, id_usuario: int, bloquear: bool = False):
             bool(origen) and bool(destino) and bool(grado_destino) and not egresa
             and not ya_matriculado_destino and not solicitud_en_curso
             and inscripciones_abiertas and pagos["completo"] and not requiere_reincorporacion
+            and not solo_en_el_colegio
         )
+    }
+
+
+def _recuperacion_del_alumno(situacion: Optional[dict]) -> Optional[dict]:
+    """Lo que ve el alumno en Matrícula sobre sus áreas desaprobadas."""
+    if not situacion or situacion["situacion"] not in (*nivelacion.SOLO_EN_EL_COLEGIO, nivelacion.RECUPERADO):
+        return None
+    return {
+        "situacion": situacion["situacion"],
+        "opcion": situacion["opcion"],
+        "anio": situacion["id_anio_escolar"],
+        "mensaje": nivelacion.aviso_alumno(situacion),
+        "bloquea": situacion["situacion"] in nivelacion.SOLO_EN_EL_COLEGIO,
+        "areas": [{"nombre": a["nombre"], "anio": a["anio"] if a["anterior"] else None,
+                   "recuperada": a["recuperada"],
+                   "cursos": [{"nombre": c["nombre"], "promedio": c["promedio"], "nota": c["nota"],
+                               "recuperado": c["recuperado"],
+                               "pago": c["pago"] and {k: c["pago"][k] for k in ("estado", "monto", "vence", "vencido")}}
+                              for c in a["cursos"]]}
+                  for a in situacion["areas"]],
     }
 
 
@@ -298,6 +332,8 @@ def obtener_info_renovacion(id_usuario: int, db: Session = Depends(get_db), curr
         "egresa": info["egresa"],
         "repite": info["repite"],
         "condicion_academica": info["condicion_academica"],
+        # Áreas por recuperar, qué eligió su apoderado y cómo va (None: nada que decir)
+        "recuperacion": _recuperacion_del_alumno(info["situacion"]),
         "ya_matriculado_destino": info["ya_matriculado_destino"],
         "puede_solicitar": info["puede_solicitar"],
         "requiere_reincorporacion": info["requiere_reincorporacion"],
@@ -345,6 +381,8 @@ def solicitar_renovacion(data: schemas.SolicitudMatriculaCreate, db: Session = D
         raise HTTPException(status_code=400, detail=f"Ya tienes matrícula registrada para el año {info['anio_destino']}")
     if info["solicitud_en_curso"]:
         raise HTTPException(status_code=409, detail=f"Ya tienes una solicitud de renovación en curso para el año {info['anio_destino']}.")
+    if info["solo_en_el_colegio"]:
+        raise HTTPException(status_code=409, detail=nivelacion.aviso_alumno(info["situacion"]))
     if not info["inscripciones_abiertas"]:
         if info["inscripcion_estado"] == "PROXIMAMENTE":
             raise HTTPException(status_code=400, detail="Las inscripciones para el próximo año aún no están abiertas")
@@ -445,6 +483,7 @@ def listar_solicitudes_renovacion(
             "respuesta_admin": s.respuesta_admin,
             "fecha_solicitud": s.fecha_solicitud.isoformat() if s.fecha_solicitud else None,
             "pagos": None,
+            "situacion": None,
         })
 
     # Lo que le falta pagar a cada alumno, solo en las que están por decidir.
@@ -464,6 +503,17 @@ def listar_solicitudes_renovacion(
                     {f["id_alumno"]: anios.get(destino) for f in filas})
                 for f in filas:
                     f["pagos"] = revisados[f["id_alumno"]]
+            # Quien está en nivelación, no recuperó o repite no se aprueba
+            # desde aquí: la pantalla lo dice antes de intentarlo.
+            por_origen = {}
+            for f in pendientes:
+                por_origen.setdefault(f["anio_origen"], []).append(f)
+            for origen, filas in por_origen.items():
+                suyas = nivelacion.situaciones(db, origen, [f["id_alumno"] for f in filas]) if origen else {}
+                for f in filas:
+                    s = suyas.get(f["id_alumno"])
+                    if s and s["situacion"] in nivelacion.SOLO_EN_EL_COLEGIO:
+                        f["situacion"] = {"codigo": s["situacion"], "areas": nivelacion.texto_areas(s)}
         except SQLAlchemyError as e:
             db.rollback()
             logger.error("No se pudieron revisar los pagos de las solicitudes de renovación: %s",
@@ -544,7 +594,7 @@ def decidir_solicitud_renovacion(
 
         # Grado y condición: la misma regla que la renovación manual
         # (servicio_matricula.calcular_destino): repite → mismo grado; si no,
-        # el siguiente, CONDICIONADA si aún tiene cursos sin recuperar.
+        # el siguiente.
         destino_calc = servicio_matricula.calcular_destino(db, solicitud.id_alumno, mat_origen)
         id_grado_destino = destino_calc["id_grado"]
         tipo_matricula = destino_calc["tipo_matricula"]
@@ -555,6 +605,25 @@ def decidir_solicitud_renovacion(
                 status_code=400,
                 detail="No se pudo determinar el grado destino del alumno."
             )
+
+        # En nivelación todavía no puede; condicionado o repitente, solo a mano
+        # y con su permiso. Pudo enviar la solicitud antes de esta regla.
+        situacion = destino_calc["situacion"]
+        if situacion and situacion["situacion"] in nivelacion.SOLO_EN_EL_COLEGIO:
+            db.rollback()
+            if situacion["situacion"] == nivelacion.EN_NIVELACION:
+                motivo = "No se puede aprobar todavía. " + nivelacion.motivo_en_nivelacion(situacion)
+            elif situacion["situacion"] == nivelacion.REPITE:
+                motivo = ("El alumno repite de año por desaprobar 4 o más áreas: solo se acepta desde «Renovar "
+                          "manualmente», con el permiso «Renovar a quien repite».")
+            else:
+                motivo = (f"Le quedó sin recuperar {nivelacion.texto_areas(situacion)}: solo puede pasar con "
+                          "matrícula condicionada, desde «Renovar manualmente» y con el permiso «Aprobar "
+                          "matrícula condicionada».")
+            raise HTTPException(status_code=409, detail={
+                "codigo": "SITUACION_SOLO_MANUAL", "mensaje": motivo,
+                "situacion": {"codigo": situacion["situacion"], "areas": nivelacion.texto_areas(situacion)},
+            })
 
         # Pagos del año de origen: pudo enviar la solicitud antes de esta regla,
         # habérsele creado un cargo después o extornado un pago. Con deuda solo
@@ -810,7 +879,11 @@ def listar_no_renovados(
         .all()
     }
 
-    from app.modules.verano import service as verano_service
+    # Los que repiten el último grado no egresan. Una sola consulta para todos.
+    from app.modules.verano.models import EvaluacionFinal
+    repiten = {i for (i,) in db.query(EvaluacionFinal.id_alumno).filter(
+        EvaluacionFinal.id_anio_escolar == origen.id_anio_escolar,
+        EvaluacionFinal.resultado == nivelacion.REPITE).all()}
     alumnos_no_renovados = []
     for m in matriculas_origen:
         alumno = m.alumno
@@ -818,10 +891,8 @@ def listar_no_renovados(
             continue
 
         # Egresa (terminó el último grado), salvo que repita: no es «no renovado».
-        if m.grado and _calcular_siguiente_grado(db, m.grado) is None:
-            ev = verano_service.ultima_evaluacion(db, alumno.id_alumno, origen.id_anio_escolar)
-            if not (ev and ev.resultado == "REPITE"):
-                continue
+        if m.grado and alumno.id_alumno not in repiten and _calcular_siguiente_grado(db, m.grado) is None:
+            continue
 
         alumnos_no_renovados.append({
             "id_alumno": alumno.id_alumno,
@@ -1007,6 +1078,9 @@ def vista_previa_renovacion_manual(
         # Lo dice el servidor y no la copia de permisos de la pantalla, que
         # puede ser de antes de que se los cambiaran.
         "puede_con_deuda": puede(db, current_user, "gestion_estudiantes", "renovaciones", CON_DEUDA),
+        # True si no hace falta ningún permiso, o si tiene el que hace falta.
+        "puede_condicion": (not analisis["permiso_condicion"]
+                            or analisis["permiso_condicion"] in _permisos_condicion(db, current_user)),
     }
 
 
@@ -1019,6 +1093,8 @@ class RenovacionManualRequest(BaseModel):
     # Si le faltan pagos hay que confirmarlo (409 DEUDA_POR_CONFIRMAR si no) y
     # tener el permiso «Renovar con deuda» (403 DEUDA_SIN_PERMISO si no).
     confirmar_deuda: bool = False
+    # Igual si quedará condicionada o repite (CONDICION_POR_CONFIRMAR / _SIN_PERMISO).
+    confirmar_condicion: bool = False
     comentario: Optional[str] = Field(None, max_length=500)
 
 
@@ -1039,7 +1115,9 @@ def renovar_matricula_manual(
         resultado = servicio_matricula.renovar(
             db, datos.id_alumno, datos.id_anio_destino, datos.id_grado, datos.id_seccion,
             datos.confirmar_deuda, datos.comentario,
-            puede_con_deuda=puede(db, current_user, "gestion_estudiantes", "renovaciones", CON_DEUDA))
+            puede_con_deuda=puede(db, current_user, "gestion_estudiantes", "renovaciones", CON_DEUDA),
+            permisos_condicion=_permisos_condicion(db, current_user),
+            confirmar_condicion=datos.confirmar_condicion)
         db.commit()
     except ErrorMatricula as e:
         db.rollback()

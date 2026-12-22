@@ -102,7 +102,8 @@ class TipoPago(Base):
     __tablename__ = "tipo_pago"
     
     id_tipo_pago = Column(Integer, primary_key=True, index=True)
-    categoria = Column(Enum('VACANTE', 'MATRICULA', 'PENSION', 'MODULO', 'OTRO'), default='OTRO')
+    # RECUPERACION = examen de recuperación, uno por curso (nivelacion/service.py, SQL 45).
+    categoria = Column(Enum('VACANTE', 'MATRICULA', 'PENSION', 'MODULO', 'OTRO', 'RECUPERACION'), default='OTRO')
     nombre = Column(String(150), nullable=False)
     costo = Column(Numeric(10, 2), nullable=False)
     fecha_inicio = Column(String(5), nullable=False) # Formato "MM-DD"

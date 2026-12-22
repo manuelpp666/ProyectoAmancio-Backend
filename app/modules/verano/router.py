@@ -12,6 +12,7 @@ from app.core.util.email import enviar_correos
 from app.core.util import notificaciones as notif
 
 from . import models, schemas, service
+from app.modules.nivelacion import service as nivelacion
 from app.modules.academic import models as ac_models
 from app.modules.enrollment import models as en_models
 from app.modules.finance import models as fi_models
@@ -236,21 +237,18 @@ def estado_inscripcion_interno(id_usuario: int, db: Session = Depends(get_db),
         base["ya_inscrito"] = False
 
     # Situación académica
-    evaluacion = service.ultima_evaluacion(db, alumno.id_alumno)
-    pendientes = service.cursos_desaprobados_pendientes(db, alumno.id_alumno)
-
-    if evaluacion and evaluacion.resultado == "REPITE":
+    situacion = nivelacion.situacion_actual(db, alumno.id_alumno)
+    if situacion["situacion"] == nivelacion.REPITE:
         base["condicion"] = "REPITE"
         base["elegible"] = False
-        base["mensaje"] = "Repetirás el año académico por desaprobar 4 o más cursos, no aplica nivelación de verano."
-    elif pendientes:
-        cursos = []
-        for cd in pendientes:
-            curso = db.query(ac_models.Curso).filter(ac_models.Curso.id_curso == cd.id_curso).first()
-            cursos.append({"id_curso": cd.id_curso, "nombre": curso.nombre if curso else f"Curso {cd.id_curso}"})
+        base["mensaje"] = "Repetirás el año académico por desaprobar 4 o más áreas, no aplica nivelación de verano."
+    elif situacion["situacion"] in nivelacion.SOLO_EN_EL_COLEGIO:
+        # Examen o verano lo decide su apoderado en el colegio.
         base["condicion"] = "REQUIERE_NIVELACION"
-        base["elegible"] = True
-        base["cursos_nivelacion"] = cursos
+        base["elegible"] = False
+        base["mensaje"] = nivelacion.aviso_alumno(situacion)
+        base["cursos_nivelacion"] = [{"id_curso": c["id_curso"], "nombre": c["nombre"]}
+                                     for a in situacion["areas"] for c in a["cursos"] if not c["recuperado"]]
     else:
         base["condicion"] = "NORMAL"
         base["elegible"] = True
@@ -289,69 +287,52 @@ def inscribir_interno(datos: schemas.InscripcionVeranoInterno, background_tasks:
     if ya:
         raise HTTPException(status_code=409, detail="Ya tienes una inscripción de verano registrada.")
 
-    evaluacion = service.ultima_evaluacion(db, alumno.id_alumno)
-    if evaluacion and evaluacion.resultado == "REPITE":
+    # Quien repite no va a verano, y quien tiene áreas por recuperar no se
+    # inscribe solo: su apoderado elige en el colegio entre examen y verano.
+    situacion = nivelacion.situacion_actual(db, alumno.id_alumno)
+    if situacion["situacion"] == nivelacion.REPITE:
         raise HTTPException(status_code=400, detail="Repetirás el año académico, no aplica inscripción a verano.")
-
-    pendientes = service.cursos_desaprobados_pendientes(db, alumno.id_alumno)
-    es_nivelacion = datos.modalidad == "NIVELACION" or bool(pendientes)
-
-    # Un alumno con cursos desaprobados pendientes solo puede inscribirse en modo nivelación.
-    if pendientes and datos.modalidad != "NIVELACION":
-        raise HTTPException(
-            status_code=400,
-            detail="Tienes cursos por nivelar. Debes inscribirte en la modalidad de nivelación."
-        )
-
-    if datos.modalidad == "NIVELACION" and not pendientes:
-        raise HTTPException(status_code=400, detail="No tienes cursos por nivelar: elige cursos o talleres.")
+    if situacion["situacion"] in nivelacion.SOLO_EN_EL_COLEGIO:
+        raise HTTPException(status_code=409, detail=nivelacion.aviso_alumno(situacion))
 
     grado = _grado_actual_alumno(db, alumno.id_alumno)
     aula, _clave, _lbl = service.grupo_de_alumno(db, grado)
 
-    # Fuera de nivelación: lo elegido tiene que ser de verano y de su aula, y
-    # cada modalidad necesita al menos un curso / taller.
+    # Lo elegido tiene que ser de verano y de su aula, y cada modalidad
+    # necesita al menos un curso / taller.
     cursos_ids, talleres_ids = [], []
-    if not es_nivelacion:
-        if datos.modalidad not in ("CURSOS", "TALLER", "CURSOS_Y_TALLER"):
-            raise HTTPException(status_code=400, detail="Modalidad de verano no válida.")
-        opciones = (cursos_verano_por_grado(grado.id_grado, db) if grado
-                    else {"fijos": [], "talleres": []})
-        validos_fijos = {c["id_curso"] for c in opciones["fijos"]}
-        validos_talleres = {c["id_curso"] for c in opciones["talleres"]}
-        if datos.modalidad != "TALLER":
-            cursos_ids = list(dict.fromkeys(datos.cursos_ids or []))
-            if not cursos_ids:
-                raise HTTPException(status_code=400, detail="Elige al menos un curso de verano.")
-        if datos.modalidad != "CURSOS":
-            talleres_ids = list(dict.fromkeys(datos.talleres_ids or []))
-            if not talleres_ids:
-                raise HTTPException(status_code=400, detail="Elige al menos un taller.")
-        if set(cursos_ids) - validos_fijos or set(talleres_ids) - validos_talleres:
-            raise HTTPException(status_code=400,
-                                detail="Alguno de los cursos elegidos no corresponde a tu aula de verano. "
-                                       "Recarga la página y vuelve a elegir.")
+    if datos.modalidad not in ("CURSOS", "TALLER", "CURSOS_Y_TALLER"):
+        raise HTTPException(status_code=400, detail="No tienes cursos por nivelar: elige cursos o talleres.")
+    opciones = (cursos_verano_por_grado(grado.id_grado, db) if grado
+                else {"fijos": [], "talleres": []})
+    validos_fijos = {c["id_curso"] for c in opciones["fijos"]}
+    validos_talleres = {c["id_curso"] for c in opciones["talleres"]}
+    if datos.modalidad != "TALLER":
+        cursos_ids = list(dict.fromkeys(datos.cursos_ids or []))
+        if not cursos_ids:
+            raise HTTPException(status_code=400, detail="Elige al menos un curso de verano.")
+    if datos.modalidad != "CURSOS":
+        talleres_ids = list(dict.fromkeys(datos.talleres_ids or []))
+        if not talleres_ids:
+            raise HTTPException(status_code=400, detail="Elige al menos un taller.")
+    if set(cursos_ids) - validos_fijos or set(talleres_ids) - validos_talleres:
+        raise HTTPException(status_code=400,
+                            detail="Alguno de los cursos elegidos no corresponde a tu aula de verano. "
+                                   "Recarga la página y vuelve a elegir.")
 
     try:
         solicitud = models.SolicitudVerano(
             id_alumno=alumno.id_alumno,
             id_anio_escolar=anio.id_anio_escolar,
             id_grado=(aula.id_grado if aula else (grado.id_grado if grado else None)),
-            origen="NIVELACION" if es_nivelacion else "INTERNO",
-            modalidad="NIVELACION" if es_nivelacion else datos.modalidad,
+            origen="INTERNO",
+            modalidad=datos.modalidad,
             estado="PENDIENTE_PAGO",
         )
         db.add(solicitud)
         db.flush()
 
-        if es_nivelacion:
-            # Cursos precargados = los desaprobados pendientes
-            for cd in pendientes:
-                db.add(models.SolicitudVeranoCurso(
-                    id_solicitud_verano=solicitud.id, id_curso=cd.id_curso, es_taller=False
-                ))
-        else:
-            _registrar_cursos_solicitud(db, solicitud.id, cursos_ids, talleres_ids)
+        _registrar_cursos_solicitud(db, solicitud.id, cursos_ids, talleres_ids)
 
         pago = service.crear_pago_verano(db, alumno, anio)
         solicitud.id_pago = pago.id_pago
@@ -465,6 +446,14 @@ def evaluar_cierre(id_anio: str, background: BackgroundTasks, db: Session = Depe
     """Ejecuta la evaluación de fin de año (desaprobados / clasificación / correos)."""
     if current_user.get("rol") != "ADMIN":
         raise HTTPException(status_code=403, detail="No tienes permisos para esta acción")
+
+    # Evaluar otra vez puede quitar cursos por recuperar, y con ellos sus exámenes.
+    from app.modules.nivelacion import service as nivelacion
+    elegidos, _ = nivelacion.resumen_del_cierre(db, id_anio)
+    if elegidos:
+        raise HTTPException(status_code=409, detail=(
+            f"No se puede volver a evaluar {id_anio}: {elegidos} alumno(s) ya tienen elegido examen o "
+            "verano en «Recuperación». No se cambió nada."))
 
     resultado = service.evaluar_cierre_anio(
         db, id_anio, con_correos=notif.activa("APODERADO.fin_anio"))

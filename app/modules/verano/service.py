@@ -1,14 +1,16 @@
 """
 Lógica de negocio del año académico de verano:
-- Evaluación de fin de año (cursos desaprobados, promoción / nivelación / repitencia).
+- Evaluación de fin de año (áreas desaprobadas, promoción / nivelación / repitencia).
 - Generación del pago fijo de verano y admisión al pagar.
-- Utilidades para la renovación de matrícula (condicionada / repite).
 
-Reglas:
-- Nota mínima aprobatoria configurable (default 11): promedio_final < nota_minima => desaprobado.
+Reglas (por ÁREAS desde diciembre de 2026; antes se contaban cursos):
+- El promedio de cada área es el de la libreta (nivelacion/areas.py): 10.50 cuenta como 11.
+- Nota mínima aprobatoria configurable (default 11).
 - Primaria (2do-6to): se evalúa por año (sin acumular). 1ro de primaria nunca repite.
-- Secundaria (1ro-5to): los desaprobados se acumulan mientras no se nivelen.
-- <=3 desaprobados => REQUIERE_NIVELACION ; >=4 => REPITE ; 0 => PROMOVIDO.
+- Secundaria (1ro-5to): las áreas sin recuperar de años anteriores se suman.
+- 1 a 3 áreas => REQUIERE_NIVELACION ; >=4 => REPITE ; 0 => PROMOVIDO.
+- Se deben los cursos desaprobados de cada área desaprobada: se recuperan con
+  examen o en verano (nivelacion/service.py).
 """
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -183,25 +185,31 @@ def _correos_apoderados(db: Session, id_alumno: int):
     return list(dict.fromkeys(correos))  # sin duplicados
 
 
-def _html_correo_desaprobados(alumno, cursos_nombres, resultado, nota_minima):
-    lista = "".join(f"<li>{c}</li>" for c in cursos_nombres)
+def _html_correo_desaprobados(alumno, areas, resultado, nota_minima):
+    """`areas`: [(nombre, promedio o None, [cursos por recuperar])]."""
+    from html import escape
+
+    lista = "".join(
+        f"<li><strong>{escape(nombre)}</strong>{f' (promedio {promedio:02d})' if promedio is not None else ''}: "
+        f"{escape(', '.join(cursos))}</li>" for nombre, promedio, cursos in areas)
     if resultado == "REPITE":
         detalle = (
-            "<p>Al haber desaprobado <strong>4 o más cursos</strong>, según el reglamento su hijo(a) "
-            "<strong>repetirá el año académico</strong>. Esta condición se reflejará al momento de renovar la matrícula.</p>"
+            "<p>Al haber desaprobado <strong>4 o más áreas</strong>, según el reglamento su hijo(a) "
+            "<strong>repetirá el año académico</strong>. Acérquese al colegio para renovar su matrícula "
+            "en el mismo grado.</p>"
         )
     else:
         detalle = (
-            "<p>Su hijo(a) tiene la opción de <strong>recuperar estos cursos en el año académico de verano</strong> "
-            "para nivelarse. Puede realizar la inscripción desde el campus, en el apartado de Matrícula.</p>"
-            "<p>Si no se nivela pero renueva la matrícula, pasará de año con <strong>matrícula condicionada</strong> "
-            "(apoyo académico adicional).</p>"
+            "<p>Para pasar de año, su hijo(a) tiene que <strong>recuperar los cursos indicados</strong> de cada "
+            "área. Por favor <strong>acérquese al colegio</strong> para elegir entre el "
+            "<strong>examen de recuperación</strong> de cada curso y el <strong>verano</strong>.</p>"
+            "<p>Hasta que los recupere no podrá renovar su matrícula.</p>"
         )
     return f"""
     <div style="font-family:Arial,sans-serif;color:#333;max-width:600px;margin:auto">
       <h2 style="color:#701C32">Colegio Amancio Varona</h2>
-      <p>Estimado apoderado de <strong>{alumno.nombres} {alumno.apellidos}</strong>,</p>
-      <p>Le informamos que su hijo(a) ha desaprobado los siguientes cursos
+      <p>Estimado apoderado de <strong>{escape(alumno.nombres or '')} {escape(alumno.apellidos or '')}</strong>,</p>
+      <p>Le informamos que su hijo(a) ha desaprobado las siguientes áreas
       (nota mínima aprobatoria: {nota_minima}):</p>
       <ul>{lista}</ul>
       {detalle}
@@ -214,8 +222,8 @@ def evaluar_cierre_anio(db: Session, id_anio: str, con_correos: bool = True,
                         commit: bool = True) -> dict:
     """
     Evalúa el cierre de un año escolar.
-    - Si el año es REGULAR: calcula desaprobados por alumno, clasifica el resultado,
-      registra curso_desaprobado + evaluacion_final y prepara correos a los padres.
+    - Si el año es REGULAR: calcula las áreas desaprobadas de cada alumno, clasifica el
+      resultado, registra curso_desaprobado + evaluacion_final y prepara correos a los padres.
     - Si el año es VERANO: marca como recuperados los cursos que el alumno aprobó
       en verano (nivelación).
     Devuelve un resumen y la lista de correos a enviar (para BackgroundTask).
@@ -242,53 +250,18 @@ def evaluar_cierre_anio(db: Session, id_anio: str, con_correos: bool = True,
     return _evaluar_cierre_regular(db, anio, nota_minima, con_correos, commit)
 
 
-# El único curso del que se exonera de verdad. Los docentes han marcado como
-# exonerados a alumnos de Inglés, Historia o Gramática: esos cursos siguen
-# contando para saber quién desaprueba (decisión del colegio, dic. 2026).
-CURSO_EXONERABLE = "Religión"
-
-
-def _cursos_exonerados(db: Session, id_anio: str) -> dict:
-    """{id_matricula: {id_curso}} de los exonerados de Religión de ese año."""
-    exonerados: dict = {}
-    for id_mat, id_curso in (
-        db.query(mn_models.ExoneracionCurso.id_matricula, mn_models.ExoneracionCurso.id_curso)
-        .join(en_models.Matricula,
-              en_models.Matricula.id_matricula == mn_models.ExoneracionCurso.id_matricula)
-        .join(ac_models.Curso, ac_models.Curso.id_curso == mn_models.ExoneracionCurso.id_curso)
-        .filter(en_models.Matricula.id_anio_escolar == id_anio,
-                ac_models.Curso.nombre == CURSO_EXONERABLE).all()
-    ):
-        exonerados.setdefault(id_mat, set()).add(id_curso)
-    return exonerados
-
-
-def _desaprobados_por_recuperar(db: Session, id_alumno: int):
-    """Consulta de sus cursos desaprobados que aún cuentan.
-
-    Deja fuera Religión si ese año está exonerado, también si la exoneración
-    se registró después del cierre.
-    """
-    from . import models as vr_models
-    cd = vr_models.CursoDesaprobado
-    exonerado = (
-        db.query(mn_models.ExoneracionCurso.id_exoneracion_curso)
-        .join(en_models.Matricula,
-              en_models.Matricula.id_matricula == mn_models.ExoneracionCurso.id_matricula)
-        .join(ac_models.Curso, ac_models.Curso.id_curso == mn_models.ExoneracionCurso.id_curso)
-        .filter(ac_models.Curso.nombre == CURSO_EXONERABLE,
-                en_models.Matricula.id_alumno == cd.id_alumno,
-                en_models.Matricula.id_anio_escolar == cd.id_anio_escolar,
-                mn_models.ExoneracionCurso.id_curso == cd.id_curso)
-        .correlate(cd).exists()
-    )
-    return db.query(cd).filter(cd.id_alumno == id_alumno,
-                               cd.recuperado == False,  # noqa: E712
-                               ~exonerado)
-
-
 def _evaluar_cierre_regular(db: Session, anio, nota_minima: Decimal, con_correos: bool = True,
                             commit: bool = True) -> dict:
+    """Decide quién pasa, quién requiere nivelación y quién repite, por ÁREAS.
+
+    El promedio de cada área es el de la libreta (nivelacion/areas.py). Un curso
+    desaprobado dentro de un área aprobada no cuenta ni se recupera.
+    """
+    from . import models as vr_models
+    # Aquí y no arriba: nivelacion.service usa este módulo.
+    from app.modules.nivelacion import areas as calculo
+    from app.modules.nivelacion import service as nivelacion
+
     matriculas = db.query(en_models.Matricula).options(
         joinedload(en_models.Matricula.grado).joinedload(ac_models.Grado.nivel),
         joinedload(en_models.Matricula.alumno),
@@ -299,90 +272,75 @@ def _evaluar_cierre_regular(db: Session, anio, nota_minima: Decimal, con_correos
 
     resumen = {"promovidos": 0, "requieren_nivelacion": 0, "repiten": 0, "evaluados": 0}
     correos = []
-    exonerados = _cursos_exonerados(db, anio.id_anio_escolar)
+
+    # Todo de una vez: antes eran varias consultas por alumno.
+    areas = calculo.areas_por_matricula(db, id_anio=anio.id_anio_escolar)
+    exonerados = calculo.cursos_exonerados(db, id_anio=anio.id_anio_escolar)
+    areas_de_curso = dict(db.query(ac_models.Curso.id_curso, ac_models.Curso.id_area).all())
+    boletas = {}
+    for rn in (db.query(mn_models.ResumenNota)
+               .join(en_models.Matricula,
+                     en_models.Matricula.id_matricula == mn_models.ResumenNota.id_matricula)
+               .filter(en_models.Matricula.id_anio_escolar == anio.id_anio_escolar).all()):
+        boletas.setdefault(rn.id_matricula, []).append(rn)
+    ya_anotados = {}
+    for cd in db.query(vr_models.CursoDesaprobado).filter(
+            vr_models.CursoDesaprobado.id_anio_escolar == anio.id_anio_escolar).all():
+        ya_anotados.setdefault(cd.id_alumno, {})[cd.id_curso] = cd
+    evaluaciones = {e.id_alumno: e for e in db.query(vr_models.EvaluacionFinal).filter(
+        vr_models.EvaluacionFinal.id_anio_escolar == anio.id_anio_escolar)
+        .order_by(vr_models.EvaluacionFinal.id).all()}
+    anteriores = nivelacion.filas_anteriores(
+        db, anio, [m.id_alumno for m in matriculas if nivel_de_grado(m.grado) == "SECUNDARIA"])
 
     for mat in matriculas:
         grado = mat.grado
         nivel = nivel_de_grado(grado)
         orden = grado.orden if grado else None
 
-        # Cursos con promedio final por debajo de la nota mínima
-        resumenes = db.query(mn_models.ResumenNota).filter(
-            mn_models.ResumenNota.id_matricula == mat.id_matricula
-        ).all()
-
-        desaprobados = []
-        exo = exonerados.get(mat.id_matricula, set())
-        for rn in resumenes:
-            # Exonerado de Religión: no la aprueba ni la desaprueba. Suele tener 0:
-            # al cerrar el bimestre se le pone por no haber entregado tareas.
-            if rn.id_curso in exo:
+        # Estado de cada curso en su boleta. El exonerado de Religión no la
+        # aprueba ni la desaprueba.
+        for rn in boletas.get(mat.id_matricula, []):
+            if rn.promedio_final is None or rn.id_curso in exonerados.get(mat.id_matricula, ()):
                 continue
-            if rn.promedio_final is None:
-                continue
-            if rn.promedio_final < nota_minima:
-                rn.estado_curso = "DESAPROBADO"
-                desaprobados.append(rn)
-            else:
-                rn.estado_curso = "APROBADO"
+            rn.estado_curso = ("APROBADO" if calculo.redondear(rn.promedio_final) >= nota_minima
+                               else "DESAPROBADO")
 
-        # Registrar curso_desaprobado (sin duplicar) — importado localmente para evitar ciclos
-        from . import models as vr_models
-        for rn in desaprobados:
-            existe = db.query(vr_models.CursoDesaprobado).filter(
-                vr_models.CursoDesaprobado.id_alumno == mat.id_alumno,
-                vr_models.CursoDesaprobado.id_curso == rn.id_curso,
-                vr_models.CursoDesaprobado.id_anio_escolar == anio.id_anio_escolar,
-            ).first()
-            if not existe:
+        desaprobadas = [a for a in areas.get(mat.id_matricula, []) if a.desaprobada(nota_minima)]
+        suyas_antes = anteriores.get(mat.id_alumno, [])
+        total_anio = len(desaprobadas)
+        acumulado = total_anio + nivelacion.contar_areas(suyas_antes, areas_de_curso)
+        resultado = nivelacion.resultado(nivel, orden, total_anio, acumulado)
+
+        # Cursos que debe: los desaprobados de cada área desaprobada. En 1.° de
+        # primaria se pasa siempre, así que no debe nada.
+        debe = {} if resultado == nivelacion.PROMOVIDO else {
+            c.id_curso: c for a in desaprobadas for c in a.por_recuperar(nota_minima)}
+        anotados = ya_anotados.get(mat.id_alumno, {})
+        for id_curso, c in debe.items():
+            if id_curso not in anotados:
                 db.add(vr_models.CursoDesaprobado(
                     id_alumno=mat.id_alumno,
-                    id_curso=rn.id_curso,
+                    id_curso=id_curso,
                     id_anio_escolar=anio.id_anio_escolar,
                     nivel=nivel,
-                    promedio=rn.promedio_final,
+                    promedio=c.promedio,
                     recuperado=False,
                 ))
-        db.flush()
+        # Los de una evaluación anterior de este mismo año que ya no se deben.
+        for id_curso, cd in anotados.items():
+            if id_curso not in debe and not cd.recuperado:
+                db.delete(cd)
 
-        total_anio = len(desaprobados)
-
-        # Acumulado (solo secundaria) = desaprobados no recuperados del nivel
-        acumulado = total_anio
-        if nivel == "SECUNDARIA":
-            acumulado = _desaprobados_por_recuperar(db, mat.id_alumno).filter(
-                vr_models.CursoDesaprobado.nivel == "SECUNDARIA",
-            ).count()
-
-        # Clasificación
-        if nivel == "PRIMARIA" and orden == 1:
-            resultado = "PROMOVIDO"  # 1ro de primaria nunca repite
-        elif nivel == "SECUNDARIA":
-            if acumulado >= 4:
-                resultado = "REPITE"
-            elif total_anio >= 1:
-                resultado = "REQUIERE_NIVELACION"
-            else:
-                resultado = "PROMOVIDO"
-        else:  # PRIMARIA 2do-6to (u OTRO)
-            if total_anio >= 4:
-                resultado = "REPITE"
-            elif total_anio >= 1:
-                resultado = "REQUIERE_NIVELACION"
-            else:
-                resultado = "PROMOVIDO"
-
-        # Guardar / actualizar evaluación final
-        eval_row = db.query(vr_models.EvaluacionFinal).filter(
-            vr_models.EvaluacionFinal.id_alumno == mat.id_alumno,
-            vr_models.EvaluacionFinal.id_anio_escolar == anio.id_anio_escolar,
-        ).first()
+        # Guardar / actualizar evaluación final (se cuentan ÁREAS)
+        eval_row = evaluaciones.get(mat.id_alumno)
         if not eval_row:
             eval_row = vr_models.EvaluacionFinal(
                 id_alumno=mat.id_alumno,
                 id_anio_escolar=anio.id_anio_escolar,
             )
             db.add(eval_row)
+            evaluaciones[mat.id_alumno] = eval_row
         eval_row.id_matricula = mat.id_matricula
         eval_row.nivel = nivel
         eval_row.id_grado = mat.id_grado
@@ -391,26 +349,24 @@ def _evaluar_cierre_regular(db: Session, anio, nota_minima: Decimal, con_correos
         eval_row.resultado = resultado
 
         resumen["evaluados"] += 1
-        if resultado == "PROMOVIDO":
+        if resultado == nivelacion.PROMOVIDO:
             resumen["promovidos"] += 1
-        elif resultado == "REQUIERE_NIVELACION":
+        elif resultado == nivelacion.REQUIERE_NIVELACION:
             resumen["requieren_nivelacion"] += 1
         else:
             resumen["repiten"] += 1
 
-        # Preparar correo si hay desaprobados
-        if con_correos and total_anio >= 1 and not eval_row.correo_enviado:
-            nombres_cursos = []
-            for rn in desaprobados:
-                curso = db.query(ac_models.Curso).filter(
-                    ac_models.Curso.id_curso == rn.id_curso
-                ).first()
-                nombres_cursos.append(curso.nombre if curso else f"Curso {rn.id_curso}")
+        # Preparar correo si tiene que recuperar o repite
+        if con_correos and resultado != nivelacion.PROMOVIDO and not eval_row.correo_enviado:
+            detalle_areas = [(a.nombre, a.promedio, [c.nombre for c in a.por_recuperar(nota_minima)])
+                             for a in desaprobadas]
+            if suyas_antes:
+                detalle_areas += _areas_de_antes(db, suyas_antes)
             for email in _correos_apoderados(db, mat.id_alumno):
                 correos.append({
                     "destinatario": email,
                     "asunto": f"Situación académica de {mat.alumno.nombres} {mat.alumno.apellidos}",
-                    "html": _html_correo_desaprobados(mat.alumno, nombres_cursos, resultado, nota_minima),
+                    "html": _html_correo_desaprobados(mat.alumno, detalle_areas, resultado, nota_minima),
                 })
             eval_row.correo_enviado = True
 
@@ -420,6 +376,20 @@ def _evaluar_cierre_regular(db: Session, anio, nota_minima: Decimal, con_correos
         db.flush()
     resumen["correos_encolados"] = len(correos)
     return {"resumen": resumen, "correos": correos}
+
+
+def _areas_de_antes(db: Session, filas) -> list:
+    """[(«ÁREA de 2025», None, [cursos])] de lo que arrastra de otros años."""
+    nombres = {c.id_curso: c for c in
+               db.query(ac_models.Curso.id_curso, ac_models.Curso.nombre, ac_models.Area.nombre.label("area"))
+               .outerjoin(ac_models.Area, ac_models.Area.id_area == ac_models.Curso.id_area)
+               .filter(ac_models.Curso.id_curso.in_({f.id_curso for f in filas})).all()}
+    por_area = {}
+    for f in filas:
+        c = nombres.get(f.id_curso)
+        clave = f"{(c.area if c else None) or 'Sin área'} de {f.id_anio_escolar}"
+        por_area.setdefault(clave, []).append(c.nombre if c else f"Curso {f.id_curso}")
+    return [(area, None, sorted(cursos)) for area, cursos in sorted(por_area.items())]
 
 
 def _evaluar_cierre_verano(db: Session, anio, nota_minima: Decimal, commit: bool = True) -> dict:
@@ -460,40 +430,19 @@ def _evaluar_cierre_verano(db: Session, anio, nota_minima: Decimal, commit: bool
 
 
 # ---------------------------------------------------------------------------
-# Utilidades para renovación de matrícula
-# ---------------------------------------------------------------------------
-def ultima_evaluacion(db: Session, id_alumno: int, id_anio_origen: str = None):
-    from . import models as vr_models
-    q = db.query(vr_models.EvaluacionFinal).filter(
-        vr_models.EvaluacionFinal.id_alumno == id_alumno
-    )
-    if id_anio_origen:
-        e = q.filter(vr_models.EvaluacionFinal.id_anio_escolar == id_anio_origen).first()
-        if e:
-            return e
-    return q.order_by(vr_models.EvaluacionFinal.fecha.desc()).first()
-
-
-def tiene_desaprobados_pendientes(db: Session, id_alumno: int) -> bool:
-    return _desaprobados_por_recuperar(db, id_alumno).count() > 0
-
-
-def cursos_desaprobados_pendientes(db: Session, id_alumno: int):
-    return _desaprobados_por_recuperar(db, id_alumno).all()
-
-
-# ---------------------------------------------------------------------------
 # Pago fijo de verano y admisión al pagar
 # ---------------------------------------------------------------------------
 def seleccionar_tipo_pago_verano(db: Session):
     """Tipo de pago fijo del verano: un TipoPago activo marcado como VERANO
-    (o AMBOS), que no sea VACANTE ni MATRÍCULA."""
+    (o AMBOS), que no sea VACANTE ni MATRÍCULA. El examen de recuperación nunca:
+    se cobra aparte (nivelacion/service.py)."""
     tipos = db.query(fi_models.TipoPago).filter(
         fi_models.TipoPago.activo == True,  # noqa: E712
         fi_models.TipoPago.periodo_academico.in_([
             fi_models.PeriodoAcademico.VERANO, fi_models.PeriodoAcademico.AMBOS
         ]),
     ).all()
+    tipos = [t for t in tipos if t.categoria != "RECUPERACION"]
     # Preferimos los que NO son vacante/matrícula (el pago de verano es único).
     preferidos = [t for t in tipos if t.categoria not in ("VACANTE", "MATRICULA")]
     if preferidos:

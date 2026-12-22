@@ -21,7 +21,9 @@ POR QUÉ HAY UN REGISTRO (tabla `cierre_anio`, SQL 33)
   Todo el cierre (docentes + evaluación + registro) va en UNA transacción: o
   queda hecho y anotado, o no queda nada.
 
-  Lo único que no se puede deshacer son los correos ya enviados.
+  Lo único que no se puede deshacer son los correos ya enviados. Y si ya hay
+  exámenes de recuperación pagados o con nota (nivelacion/service.py), el
+  cierre no se deshace: son de los cursos que se borrarían.
 """
 from __future__ import annotations
 
@@ -390,11 +392,17 @@ def _leer_detalle(registro: CierreAnio) -> dict:
 
 def resumen(db: Session, registro: CierreAnio) -> dict:
     """Lo que haría `revertir`, para pedir confirmación antes."""
-    _, Matricula, *_resto = _modelos()
+    _, Matricula, *_resto, CursoDesaprobado, _evaluacion = _modelos()
+    from app.modules.nivelacion import service as nivelacion
     from app.modules.verano.models import SolicitudVerano
 
     d = _leer_detalle(registro)
+    nivelacion.exigir_sin_examenes(db, registro.id_anio_escolar)
     avisos = []
+    elegidas, cobros = nivelacion.resumen_del_cierre(db, registro.id_anio_escolar)
+    if elegidas:
+        avisos.append(f"{elegidas} alumno(s) ya tienen elegido examen o verano en «Recuperación»: se borrará esa "
+                      f"elección y se anularán sus cobros sin pagar ({cobros}).")
     # Lo que se pudo construir ENCIMA de la evaluación errónea no se deshace
     # solo: se avisa para revisarlo a mano.
     try:
@@ -424,7 +432,9 @@ def resumen(db: Session, registro: CierreAnio) -> dict:
         "docentes": len(d.get("docentes", [])),
         "alumnos": len(d.get(CLAVE_SIN_MATRICULA, [])),
         "evaluaciones": len(d.get("evaluaciones_creadas", [])) + len(d.get("evaluaciones_previas", [])),
-        "desaprobados": len(d.get("desaprobados_creados", [])),
+        # Los que siguen ahí: el SQL 45 quitó los de áreas aprobadas.
+        "desaprobados": db.query(CursoDesaprobado).filter(
+            CursoDesaprobado.id.in_(d.get("desaprobados_creados") or [])).count(),
         "recuperados": len(d.get("recuperados", [])),
         "cursos": sum(len(v) for v in d.get("resumen_previo", {}).values()),
         "correos": registro.correos or 0,
@@ -432,8 +442,13 @@ def resumen(db: Session, registro: CierreAnio) -> dict:
     }
 
 
-def revertir(db: Session, registro: CierreAnio, id_usuario: Optional[int]) -> dict:
-    """Deshace el cierre. NO confirma: el que llama hace commit o rollback."""
+def revertir(db: Session, registro: CierreAnio, id_usuario: Optional[int],
+             usuario: Optional[dict] = None, apuntes: Optional[list] = None) -> dict:
+    """Deshace el cierre. NO confirma: el que llama hace commit o rollback.
+
+    En `apuntes` deja lo que hay que anotar en el historial de ajustes (cobros
+    de examen anulados) una vez guardado. ValueError si no se puede deshacer.
+    """
     (_, _, _, ResumenNota, _, RolEnum, Usuario, CursoDesaprobado, EvaluacionFinal) = _modelos()
     d = _leer_detalle(registro)
     anio_id = registro.id_anio_escolar
@@ -464,6 +479,12 @@ def revertir(db: Session, registro: CierreAnio, id_usuario: Optional[int]) -> di
         hecho["evaluaciones"] += db.query(EvaluacionFinal).filter(
             EvaluacionFinal.id == foto.get("id")
         ).update(valores, synchronize_session=False)
+
+    # Lo que cada padre eligió para recuperar: ya no hay nada que recuperar.
+    from app.modules.nivelacion import service as nivelacion
+    anulados = nivelacion.quitar_del_cierre(db, anio_id, usuario)
+    if apuntes is not None:
+        apuntes.extend(anulados)
 
     # Cursos desaprobados que creó el cierre (si alguno ya se recuperó en un
     # verano, se respeta: eso pasó de verdad).

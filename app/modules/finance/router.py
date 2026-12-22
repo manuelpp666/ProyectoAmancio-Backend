@@ -8,6 +8,7 @@ from typing import List,Optional
 from decimal import Decimal
 from sqlalchemy import func, extract, or_, and_
 from app.db.database import get_db
+from app.core.util.errores_bd import avisar_si_falla_la_base
 from app.core.util.permisos import requiere_permiso, exigir_permiso
 from sqlalchemy.exc import SQLAlchemyError
 from . import models, schemas
@@ -1091,12 +1092,23 @@ def actualizar_moras_diarias(db: Session = Depends(get_db), _svc: bool = Depends
 # ==========================================
 # 5. TIPOS DE PAGO (Pensiones, Matriculas, etc)
 # ==========================================
+def _exigir_categoria_en_la_base(db: Session, categoria: str) -> None:
+    """Sin el SQL 45 la base guardaría la categoría nueva en blanco, sin avisar."""
+    if categoria == "RECUPERACION":
+        from app.modules.nivelacion import service as nivelacion
+        if not nivelacion.tablas_listas(db):
+            raise HTTPException(status_code=409, detail=nivelacion.FALTA_SQL)
+
+
 @router.get("/tipos-pago", response_model=List[schemas.TipoPagoResponse])
+@avisar_si_falla_la_base("No se pudieron cargar los tipos de pago. Inténtalo de nuevo en un momento.")
 def listar_tipos_pago(db: Session = Depends(get_db), current_user: dict = Depends(require_roles("ADMIN"))):
     return db.query(models.TipoPago).all()
 
 @router.post("/tipos-pago", response_model=schemas.TipoPagoResponse, dependencies=[Depends(requiere_permiso("tramites_finanzas", "tipos_pagos", "agregar"))])
+@avisar_si_falla_la_base("No se pudo guardar el tipo de pago. Recarga la lista para ver si quedó creado antes de volver a intentarlo. Si es de «Examen de recuperación», comprueba que se haya ejecutado el SQL 45.")
 def crear_tipo_pago(tipo: schemas.TipoPagoCreate, db: Session = Depends(get_db), current_user: dict = Depends(require_roles("ADMIN"))):
+    _exigir_categoria_en_la_base(db, tipo.categoria)
     nuevo_tipo = models.TipoPago(**tipo.model_dump())
     db.add(nuevo_tipo)
     db.commit()
@@ -1104,11 +1116,13 @@ def crear_tipo_pago(tipo: schemas.TipoPagoCreate, db: Session = Depends(get_db),
     return nuevo_tipo
 
 @router.put("/tipos-pago/{id}", response_model=schemas.TipoPagoResponse, dependencies=[Depends(requiere_permiso("tramites_finanzas", "tipos_pagos", "editar"))])
+@avisar_si_falla_la_base("No se pudo guardar el tipo de pago. Recarga la lista para ver cómo quedó antes de volver a intentarlo.")
 def editar_tipo_pago(id: int, tipo: schemas.TipoPagoCreate, db: Session = Depends(get_db), current_user: dict = Depends(require_roles("ADMIN"))):
     db_tipo = db.query(models.TipoPago).filter(models.TipoPago.id_tipo_pago == id).first()
     if not db_tipo:
         raise HTTPException(status_code=404, detail="Tipo de pago no encontrado")
-    
+    _exigir_categoria_en_la_base(db, tipo.categoria)
+
     for key, value in tipo.model_dump().items():
         setattr(db_tipo, key, value)
         
@@ -1117,6 +1131,7 @@ def editar_tipo_pago(id: int, tipo: schemas.TipoPagoCreate, db: Session = Depend
     return db_tipo
 
 @router.delete("/tipos-pago/{id}", dependencies=[Depends(requiere_permiso("tramites_finanzas", "tipos_pagos", "eliminar"))])
+@avisar_si_falla_la_base("No se pudo eliminar el tipo de pago y no se cambió nada. Si ya tiene cobros creados, desactívalo en vez de eliminarlo.")
 def eliminar_tipo_pago(id: int, db: Session = Depends(get_db), current_user: dict = Depends(require_roles("ADMIN"))):
     db_tipo = db.query(models.TipoPago).filter(models.TipoPago.id_tipo_pago == id).first()
     if not db_tipo:

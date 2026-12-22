@@ -1,17 +1,20 @@
 # -*- coding: utf-8 -*-
 """
-Reporte «Alumnos desaprobados»: los alumnos de un año académico con algún curso
-por debajo de la nota mínima, separados por grado.
+Reporte «Alumnos desaprobados»: los alumnos de un año académico con algún ÁREA
+desaprobada, separados por grado, y dentro de cada área los cursos que debe.
 
 DE DÓNDE SALE
-    De los promedios finales (`resumen_nota`), con la misma regla que el cierre
-    del año (verano/service.py): a los exonerados de Religión no se les cuenta. La situación
-    —repite, requiere nivelación— es la que dejó escrita ese cierre. En un año
-    que sigue en curso no hay situación todavía y el promedio es el que llevan.
+    Del promedio de cada área, el mismo de la libreta (nivelacion/areas.py):
+    10.50 cuenta como 11. Un curso desaprobado dentro de un área aprobada no
+    sale. A los exonerados de Religión no se les cuenta ese curso.
+    La situación —repite, requiere nivelación, recuperó— es la del cierre del
+    año y lo que haya pasado después con sus exámenes (nivelacion/service.py).
+    En un año que sigue en curso no hay situación todavía y el promedio es el
+    que llevan. En un verano no hay áreas: se mira curso por curso.
 
-QUIÉN SALE SIN CURSOS DESAPROBADOS ESE AÑO
-    En secundaria los desaprobados se acumulan: puede repetir por los que
-    arrastra de otros años. También sale, con esos cursos indicados aparte.
+QUIÉN SALE SIN ÁREAS DESAPROBADAS ESE AÑO
+    En secundaria se suman las que quedaron sin recuperar de años anteriores:
+    también sale, con esas áreas y su año.
 """
 from __future__ import annotations
 
@@ -22,45 +25,45 @@ from typing import Dict, List, Optional
 from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
 
-from app.modules.academic.models import AnioEscolar, Curso, Grado
+from app.modules.academic.models import AnioEscolar, Grado
 from app.modules.enrollment.models import Matricula
-from app.modules.management.models import ResumenNota
+from app.modules.nivelacion import areas as calculo
+from app.modules.nivelacion import service as nivelacion
 from app.modules.reportes.matriculados import _grado_corto, _nombre, _texto
 from app.modules.users.alumno import estados
 from app.modules.users.alumno.models import Alumno
-from app.modules.verano import service as verano_service
-from app.modules.verano.models import CursoDesaprobado, EvaluacionFinal
+from app.modules.verano.service import get_nota_minima
 
-REPITE, NIVELACION, PROMOVIDO = "REPITE", "REQUIERE_NIVELACION", "PROMOVIDO"
-# Requería nivelación y ya aprobó en verano todos los cursos que debía.
-RECUPERADO = "RECUPERADO"
-ETIQUETAS = {REPITE: "Repite", NIVELACION: "Requiere nivelación",
-             PROMOVIDO: "Promovido", RECUPERADO: "Recuperó en verano"}
+REPITE, NIVELACION, PROMOVIDO = nivelacion.REPITE, nivelacion.REQUIERE_NIVELACION, nivelacion.PROMOVIDO
+RECUPERADO, NO_RECUPERADO = nivelacion.RECUPERADO, nivelacion.NO_RECUPERADO
+ETIQUETAS = {REPITE: "Repite", nivelacion.EN_NIVELACION: "Requiere nivelación",
+             NO_RECUPERADO: "No recuperó", PROMOVIDO: "Promovido", RECUPERADO: "Recuperó"}
+OPCIONES = {nivelacion.EXAMEN: "dará examen", nivelacion.VERANO: "irá a verano"}
 FILTROS = {REPITE: "Solo los que repiten", NIVELACION: "Solo los que requieren nivelación"}
 
 
-def _cursos(db: Session, id_anio: str, nota_minima) -> Dict[int, List[dict]]:
-    """{id_matricula: [cursos desaprobados]}, sin Religión para sus exonerados."""
-    exonerados = verano_service._cursos_exonerados(db, id_anio)
-    recuperados = {(r.id_alumno, r.id_curso) for r in
-                   db.query(CursoDesaprobado.id_alumno, CursoDesaprobado.id_curso)
-                   .filter(CursoDesaprobado.id_anio_escolar == id_anio,
-                           CursoDesaprobado.recuperado == True).all()}  # noqa: E712
-    salida: Dict[int, List[dict]] = {}
-    for r in (db.query(ResumenNota.id_matricula, Matricula.id_alumno, ResumenNota.id_curso,
-                       ResumenNota.promedio_final, Curso.nombre)
-              .join(Matricula, Matricula.id_matricula == ResumenNota.id_matricula)
-              .join(Curso, Curso.id_curso == ResumenNota.id_curso)
-              .filter(Matricula.id_anio_escolar == id_anio,
-                      ResumenNota.promedio_final < nota_minima)
-              .order_by(Curso.nombre).all()):
-        if r.id_curso in exonerados.get(r.id_matricula, ()):
+def _areas(del_anio: List[calculo.AreaAnual], situacion: Optional[dict], minima) -> List[dict]:
+    """Las áreas desaprobadas con los cursos que se deben, y cómo van sus
+    exámenes. Primero las que arrastra de otros años."""
+    seguimiento = situacion["areas"] if situacion else []
+    salida = [{"nombre": a["nombre"], "anio": a["anio"], "promedio": a["promedio"],
+               "promedio_final": a["promedio_final"], "recuperada": a["recuperada"],
+               "cursos": [{"curso": c["nombre"], "promedio": c["promedio"], "nota": c["nota"],
+                           "recuperado": c["recuperado"]} for c in a["cursos"]]}
+              for a in seguimiento if a["anterior"]]
+    de_hoy = {a["id_area"]: a for a in seguimiento if not a["anterior"]}
+    for a in del_anio:
+        debe = a.por_recuperar(minima)
+        if not debe:
             continue
-        salida.setdefault(r.id_matricula, []).append({
-            "curso": _texto(r.nombre) or f"Curso {r.id_curso}",
-            "promedio": float(r.promedio_final),
-            "recuperado": (r.id_alumno, r.id_curso) in recuperados,
-        })
+        suya = de_hoy.get(a.id_area) or {}
+        cursos = {c["id_curso"]: c for c in suya.get("cursos", [])}
+        salida.append({
+            "nombre": a.nombre, "anio": None, "promedio": a.promedio,
+            "promedio_final": suya.get("promedio_final"), "recuperada": bool(suya.get("recuperada")),
+            "cursos": [{"curso": c.nombre, "promedio": float(c.promedio),
+                        "nota": cursos.get(c.id_curso, {}).get("nota"),
+                        "recuperado": bool(cursos.get(c.id_curso, {}).get("recuperado"))} for c in debe]})
     return salida
 
 
@@ -74,10 +77,10 @@ def datos(db: Session, id_anio: str, situacion: Optional[str] = None,
     anio = db.query(AnioEscolar).filter(AnioEscolar.id_anio_escolar == id_anio).first()
     if not anio:
         return None
-    nota_minima = verano_service.get_nota_minima(db)
-    cursos = _cursos(db, anio.id_anio_escolar, nota_minima)
-    evaluaciones = {e.id_alumno: e for e in db.query(EvaluacionFinal).filter(
-        EvaluacionFinal.id_anio_escolar == anio.id_anio_escolar).all()}
+    nota_minima = get_nota_minima(db)
+    es_verano = (anio.tipo or "REGULAR").strip().upper() == "VERANO"
+    areas = calculo.areas_por_matricula(db, id_anio=anio.id_anio_escolar, por_curso=es_verano)
+    situaciones = {} if es_verano else nivelacion.situaciones(db, anio.id_anio_escolar, con_promedios=True)
 
     filas = (
         db.query(Matricula)
@@ -110,16 +113,11 @@ def datos(db: Session, id_anio: str, situacion: Optional[str] = None,
                                   estados.normalizar(a.estado_ingreso))
         g["matriculados"] += not retirado
 
-        suyos = cursos.get(m.id_matricula, [])
-        ev = evaluaciones.get(m.id_alumno)
-        resultado = ev.resultado if ev else None
-        # Los dos números los guardó el cierre a la vez: la diferencia son los
-        # que arrastraba de años anteriores (solo se acumulan en secundaria).
-        anteriores = max(0, (ev.acumulado_desaprobados or 0) - (ev.total_desaprobados or 0)) if ev else 0
-        if not suyos and not (resultado == REPITE and anteriores):
+        s = situaciones.get(m.id_alumno)
+        suyas = _areas(areas.get(m.id_matricula, []), s, nota_minima)
+        if not suyas:
             continue
-        if resultado == NIVELACION and all(c["recuperado"] for c in suyos):
-            resultado = RECUPERADO
+        resultado = s["situacion"] if s else None
 
         if retirado:
             n_retirados += 1
@@ -128,19 +126,21 @@ def datos(db: Session, id_anio: str, situacion: Optional[str] = None,
         else:
             g["desaprobados"] += 1
             g["repiten"] += resultado == REPITE
-            g["nivelacion"] += resultado == NIVELACION
+            g["nivelacion"] += resultado in (nivelacion.EN_NIVELACION, NO_RECUPERADO)
             g["promovidos"] += resultado in (PROMOVIDO, RECUPERADO)
-        if situacion and resultado != situacion:
+        if situacion and resultado not in (
+                (REPITE,) if situacion == REPITE else (nivelacion.EN_NIVELACION, NO_RECUPERADO)):
             continue
         g["alumnos"].append({
             "id_alumno": a.id_alumno,
             "dni": _texto(a.dni),
             "alumno": _nombre(a),
             "seccion": _texto(m.seccion.nombre) if m.seccion else None,
-            "cursos": suyos,
-            "anteriores": anteriores,
+            "areas": suyas,
             "situacion": resultado,
             "etiqueta": ETIQUETAS.get(resultado),
+            # Lo que eligió el padre, mientras no se sepa si recupera
+            "opcion": s["opcion"] if s and resultado == nivelacion.EN_NIVELACION else None,
             "retirado": retirado,
         })
 
@@ -155,12 +155,9 @@ def datos(db: Session, id_anio: str, situacion: Optional[str] = None,
         "tipo": (anio.tipo or "REGULAR").strip().upper(),
         "nota_minima": float(nota_minima),
         # Ya pasó por el cierre: hay quien repite y quien requiere nivelación.
-        "evaluado": bool(evaluaciones),
-        "en_curso": not evaluaciones and (not anio.fecha_fin or anio.fecha_fin >= dt.date.today()),
-        "con_notas": bool(cursos) or db.query(ResumenNota.id_resumen_notas).join(
-            Matricula, Matricula.id_matricula == ResumenNota.id_matricula).filter(
-            Matricula.id_anio_escolar == anio.id_anio_escolar,
-            ResumenNota.promedio_final.isnot(None)).first() is not None,
+        "evaluado": bool(situaciones),
+        "en_curso": not situaciones and (not anio.fecha_fin or anio.fecha_fin >= dt.date.today()),
+        "con_notas": bool(areas),
         "filtro": situacion,
         "matriculados": suma("matriculados"),
         "desaprobados": suma("desaprobados"),
@@ -175,16 +172,24 @@ def datos(db: Session, id_anio: str, situacion: Optional[str] = None,
 # ---------------------------------------------------------------------------
 # Excel
 # ---------------------------------------------------------------------------
-def _texto_cursos(x: dict) -> str:
-    partes = [f"{c['curso']} ({c['promedio']:.2f}{', recuperado' if c['recuperado'] else ''})"
-              for c in x["cursos"]]
-    if x["anteriores"]:
-        partes.append(f"{'más ' if partes else ''}{x['anteriores']} de años anteriores")
-    return ", ".join(partes)
+def _texto_areas(x: dict) -> str:
+    """Un renglón por área: «COMUNICACION (10): Gramática 09.50, Plan Lector 08.00»."""
+    renglones = []
+    for a in x["areas"]:
+        promedio = "" if a["promedio"] is None else f" ({a['promedio']:02d})"
+        cursos = ", ".join(
+            f"{c['curso']}" + ("" if c["promedio"] is None else f" {c['promedio']:05.2f}")
+            + (f" (examen {c['nota']:g})" if c["nota"] is not None else "") for c in a["cursos"])
+        final = " - RECUPERADA" if a["recuperada"] else ""
+        if a["promedio_final"] is not None:
+            final += f" (quedó en {a['promedio_final']:02d})"
+        renglones.append(f"{a['nombre']}{' de ' + a['anio'] if a['anio'] else ''}{promedio}: {cursos}{final}")
+    return "\n".join(renglones)
 
 
 def _situacion(x: dict) -> str:
-    return " - ".join(t for t in (x["etiqueta"], "Retirado" if x["retirado"] else None) if t) or "-"
+    return " - ".join(t for t in (x["etiqueta"], OPCIONES.get(x["opcion"]),
+                                  "Retirado" if x["retirado"] else None) if t) or "-"
 
 
 def excel(rep: dict, nombre_hoja) -> io.BytesIO:
@@ -226,13 +231,19 @@ def excel(rep: dict, nombre_hoja) -> io.BytesIO:
     for c in range(3, len(columnas) + 1):
         letra = get_column_letter(c)
         h.poner(ws, f, c, None, h.negrita, h.CREMA, h.centro).value = f"=SUM({letra}5:{letra}{f - 1})"
-    notas = ["«Desaprobados» son los alumnos con al menos un curso por debajo de la nota mínima. "
-             "A los exonerados de Religión no se les cuenta ese curso."]
+    if rep["tipo"] == "VERANO":
+        notas = ["«Desaprobados» son los alumnos con al menos un curso por debajo de la nota mínima."]
+    else:
+        notas = ["«Desaprobados» son los alumnos con al menos un ÁREA por debajo de la nota mínima. El promedio "
+                 "de cada área es el de la libreta (10.50 cuenta como 11). A los exonerados de Religión no se "
+                 "les cuenta ese curso.",
+                 "Con 1 a 3 áreas se requiere nivelación; con 4 o más se repite. Los cursos indicados son los "
+                 "que hay que recuperar de cada área."]
     if rep["en_curso"]:
         notas.append("El año sigue en curso: son los promedios que llevan hasta hoy y pueden cambiar.")
     if rep["promovidos"]:
-        notas.append("«Promovidos»: en 1.° de primaria se pasa de grado aunque haya cursos "
-                     "desaprobados. También quienes ya recuperaron todos en verano.")
+        notas.append("«Promovidos»: en 1.° de primaria se pasa de grado aunque haya áreas "
+                     "desaprobadas. También quienes ya recuperaron todas.")
     if any(x["retirado"] for g in rep["grados"] for x in g["alumnos"]):
         notas.append("Los retirados aparecen en su grado, pero no se cuentan en los totales.")
     h.notas_al_pie(ws, f + 2, notas, len(columnas))
@@ -246,8 +257,9 @@ def excel(rep: dict, nombre_hoja) -> io.BytesIO:
         ("DNI", 11, lambda x: x["dni"], True),
         ("Apellidos y nombres", 38, lambda x: x["alumno"], False),
         ("Sección", 14, lambda x: x["seccion"] or "Sin sección", True),
-        ("Cursos", 8, lambda x: len(x["cursos"]), True),
-        ("Cursos desaprobados y su promedio", 70, _texto_cursos, False),
+        ("Cursos" if rep["tipo"] == "VERANO" else "Áreas", 8, lambda x: len(x["areas"]), True),
+        ("Cursos desaprobados" if rep["tipo"] == "VERANO" else "Áreas desaprobadas y cursos por recuperar", 78,
+         _texto_areas, False),
     ]
     if rep["evaluado"] or any(x["retirado"] for g in rep["grados"] for x in g["alumnos"]):
         del_grado.append(("Situación", 24, _situacion, True))
@@ -266,7 +278,8 @@ def excel(rep: dict, nombre_hoja) -> io.BytesIO:
             for c, (_, ancho, valor, centrado) in enumerate(del_grado, 1):
                 v = i if valor is None else valor(x)
                 # Renglones que ocupará, con margen porque las palabras no se parten.
-                lineas = max(lineas, -(-len(str(v or "")) // max(1, ancho - ancho // 10 - 1)))
+                caben = max(1, ancho - ancho // 10 - 1)
+                lineas = max(lineas, sum(max(1, -(-len(r) // caben)) for r in str(v or "").split("\n")))
                 h.poner(ws, i + 4, c, "-" if v in (None, "") else v,
                         fondo=h.CREMA if i % 2 == 0 else None,
                         alinear=h.centro if centrado else h.izquierda)

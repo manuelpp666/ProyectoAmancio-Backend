@@ -45,7 +45,11 @@ ACCIONES = ("agregar", "editar", "eliminar")
 # Acción propia de «Renovaciones de Matrícula»: renovar a mano a quien debe.
 # Aparte de ACCIONES para que no aparezca en las pestañas que las llevan todas.
 CON_DEUDA = "con_deuda"
-TODAS_LAS_ACCIONES = ACCIONES + (CON_DEUDA,)
+# También propias de Renovaciones: aprobar la matrícula condicionada de quien
+# no recuperó todas sus áreas, y renovar a quien repite de grado.
+CONDICIONADA = "condicionada"
+REPITENTES = "repitentes"
+TODAS_LAS_ACCIONES = ACCIONES + (CON_DEUDA, CONDICIONADA, REPITENTES)
 
 
 def _pestana(*acciones: str):
@@ -62,9 +66,12 @@ CATALOGO = {
         "estudiantes": _pestana("agregar", "editar", "eliminar"),
         "postulantes": _pestana("editar"),
         # editar = confirmar (aprobar o rechazar solicitudes); agregar = renovar
-        # a mano; con_deuda = renovar a mano a quien debe (necesita agregar);
-        # eliminar = deshacer una renovación ya aprobada.
-        "renovaciones": _pestana("editar", "agregar", CON_DEUDA, "eliminar"),
+        # a mano; con_deuda = renovar a mano a quien debe, condicionada = a quien
+        # no recuperó sus áreas y repitentes = a quien repite (las tres necesitan
+        # agregar); eliminar = deshacer una renovación ya aprobada.
+        "renovaciones": _pestana("editar", "agregar", CON_DEUDA, CONDICIONADA, REPITENTES, "eliminar"),
+        # editar = marcar si dará examen o irá a verano; agregar = notas del examen.
+        "recuperacion": _pestana("editar", "agregar"),
         "verano": _pestana("editar"),
         # Las notas en sí solo se leen; «editar» es encender o apagar si los
         # alumnos las ven en su campus (core/util/visibilidad_notas.py).
@@ -128,6 +135,8 @@ HEREDADOS = {
     ("reportes", "deudores"): ("tramites_finanzas", "conciliacion"),
     ("reportes", "matriculados"): ("gestion_estudiantes", "estudiantes"),
     ("reportes", "desaprobados"): ("gestion_estudiantes", "notas"),
+    # Con acciones: cada una empieza como la del mismo nombre en la de origen.
+    ("gestion_estudiantes", "recuperacion"): ("gestion_estudiantes", "renovaciones"),
 }
 
 # Acciones nuevas en una pestaña que ya existía. Sin esto, a quien tenía la
@@ -146,11 +155,13 @@ ACCIONES_HEREDADAS = {
 # Espejo de SOLO_SI_SE_MARCA en src/config/permisos.ts.
 SOLO_SI_SE_MARCA = (
     ("gestion_estudiantes", "renovaciones", CON_DEUDA),
+    ("gestion_estudiantes", "renovaciones", CONDICIONADA),
+    ("gestion_estudiantes", "renovaciones", REPITENTES),
 )
 
 # Acciones que no valen sin otra de su misma pestaña.
 # Espejo de ACCION_REQUIERE en src/config/permisos.ts.
-ACCION_REQUIERE = {CON_DEUDA: "agregar"}
+ACCION_REQUIERE = {CON_DEUDA: "agregar", CONDICIONADA: "agregar", REPITENTES: "agregar"}
 
 # Nombres para los mensajes de error: lo que el administrador ve en pantalla.
 ETIQUETAS = {
@@ -159,6 +170,7 @@ ETIQUETAS = {
     "gestion_estudiantes.estudiantes": "Estudiantes",
     "gestion_estudiantes.postulantes": "Solicitudes de Admisión",
     "gestion_estudiantes.renovaciones": "Renovaciones de Matrícula",
+    "gestion_estudiantes.recuperacion": "Recuperación",
     "gestion_estudiantes.verano": "Inscripciones de Verano",
     "gestion_estudiantes.notas": "Notas Finales",
     "gestion_estudiantes.asistencia": "Reporte de Asistencia",
@@ -195,7 +207,9 @@ ETIQUETAS = {
 }
 
 VERBOS = {"agregar": "agregar", "editar": "editar", "eliminar": "eliminar", "ver": "entrar",
-          CON_DEUDA: "renovar alumnos con deuda"}
+          CON_DEUDA: "renovar alumnos con deuda",
+          CONDICIONADA: "aprobar matrículas condicionadas",
+          REPITENTES: "renovar a quien repite"}
 
 # Pestañas cuyas casillas tienen nombre propio en el panel (`nombresAcciones`
 # en src/config/permisos.ts). El aviso de rechazo usa el mismo nombre que ve
@@ -216,7 +230,13 @@ VERBOS_POR_PESTANA = {
         "editar": "confirmar renovaciones",
         "agregar": "renovar manualmente",
         CON_DEUDA: "renovar alumnos con deuda",
+        CONDICIONADA: "aprobar matrículas condicionadas",
+        REPITENTES: "renovar a quien repite",
         "eliminar": "deshacer renovaciones",
+    },
+    "gestion_estudiantes.recuperacion": {
+        "editar": "elegir examen o verano",
+        "agregar": "registrar notas de recuperación",
     },
 }
 
@@ -265,15 +285,19 @@ def normalizar(permisos, plantilla=None) -> dict:
             salida[clave] = normalizar(valor, sub)
 
     if raiz and not todo:
-        for (modulo, pestana), (modulo_origen, origen) in HEREDADOS.items():
-            rama = guardado.get(modulo)
-            if rama is None or (isinstance(rama, dict) and rama.get(pestana) is None):
-                salida[modulo][pestana] = salida[modulo_origen][origen]["ver"]
+        # Primero las acciones: de ellas también se hereda.
         for (modulo, pestana, accion), origen in ACCIONES_HEREDADAS.items():
             rama = guardado.get(modulo)
             guardada = rama.get(pestana) if isinstance(rama, dict) else None
             if isinstance(guardada, dict) and accion not in guardada:
                 salida[modulo][pestana][accion] = salida[modulo][pestana][origen]
+        for (modulo, pestana), (modulo_origen, origen) in HEREDADOS.items():
+            rama = guardado.get(modulo)
+            if rama is None or (isinstance(rama, dict) and rama.get(pestana) is None):
+                de_origen = salida[modulo_origen][origen]
+                forma = CATALOGO[modulo][pestana]
+                salida[modulo][pestana] = ({a: de_origen.get(a, de_origen["ver"]) for a in forma}
+                                           if isinstance(forma, dict) else de_origen["ver"])
         for modulo, pestana, accion in SOLO_SI_SE_MARCA:
             rama = guardado.get(modulo)
             guardada = rama.get(pestana) if isinstance(rama, dict) else None
