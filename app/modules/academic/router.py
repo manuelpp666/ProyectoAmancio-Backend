@@ -3,6 +3,7 @@ from fastapi import APIRouter, Depends, HTTPException, status, Query, Body, Back
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from app.db.database import get_db
+from app.core.util.errores_bd import avisar_si_falla_la_base
 from app.core.util.permisos import requiere_permiso
 from . import models, schemas, consultas
 from typing import List, Optional
@@ -246,6 +247,7 @@ def crear_anio(anio: schemas.AnioEscolarCreate, background_tasks: BackgroundTask
 
 # --- NUEVO ENDPOINT: Editar fechas de un año existente ---
 @router.patch("/anios/{anio_id}", dependencies=[Depends(requiere_permiso("academico", "estructura", "editar"))])
+@avisar_si_falla_la_base("No se pudo terminar de guardar el año. Recarga la página para ver cómo quedó antes de volver a intentarlo.")
 def editar_anio(anio_id: str, datos: EditarAnioRequest, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_user: dict = Depends(get_current_user)):
     if current_user.get("rol") != "ADMIN":
         raise HTTPException(status_code=403, detail="No puedes modificar esta información.")

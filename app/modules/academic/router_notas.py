@@ -43,6 +43,7 @@ from sqlalchemy.exc import OperationalError, ProgrammingError
 from sqlalchemy.orm import Session
 
 from app.db.database import get_db
+from app.core.util.errores_bd import avisar_si_falla_la_base
 from app.core.util.security import get_current_user
 from app.modules.academic.models import (AnioEscolar, Area, Curso, Grado, Nivel,
                                          PlanEstudio, Seccion)
@@ -135,6 +136,7 @@ def _base(db: Session, anio: str, nivel, id_grado, id_seccion, dni):
 
 
 @router.get("/notas-finales")
+@avisar_si_falla_la_base("No se pudieron cargar las notas. Inténtalo de nuevo en un momento.")
 def notas_finales(
     anio: Optional[str] = Query(None, description="Año escolar; por defecto el activo"),
     bimestre: Optional[int] = Query(None, ge=1, le=4),
@@ -407,6 +409,7 @@ def notas_finales(
 
 
 @router.get("/notas-finales/filtros")
+@avisar_si_falla_la_base("No se pudieron cargar los filtros. Inténtalo de nuevo en un momento.")
 def filtros_disponibles(
     anio: Optional[str] = Query(None),
     db: Session = Depends(get_db),
@@ -420,7 +423,16 @@ def filtros_disponibles(
              .order_by(AnioEscolar.id_anio_escolar.desc()).all()]
     if not anio:
         activo = next((a for a in anios if a["activo"]), None)
-        anio = activo["id"] if activo else (anios[0]["id"] if anios else None)
+        if activo:
+            anio = activo["id"]
+        else:
+            # Sin año activo (entre el cierre de uno y el inicio del otro) se
+            # abre el último que tenga notas. El más reciente puede ser el que
+            # aún no empieza, y saldría la pantalla vacía y sin bimestres.
+            con_notas = (db.query(Matricula.id_anio_escolar)
+                         .join(Nota, Nota.id_matricula == Matricula.id_matricula)
+                         .order_by(Matricula.id_anio_escolar.desc()).first())
+            anio = con_notas[0] if con_notas else (anios[0]["id"] if anios else None)
 
     secciones = []
     if anio:

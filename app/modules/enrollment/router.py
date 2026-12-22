@@ -15,6 +15,7 @@ from app.modules.virtual.traslado import trasladar_entregas
 from app.modules.users import models as users_models
 from app.modules.academic import models as academic_models
 from app.modules.finance import models as finance_models
+from app.core.util.errores_bd import avisar_si_falla_la_base
 from app.core.util.permisos import CON_DEUDA, exigir_permiso, puede, tiene_permiso
 from sqlalchemy.exc import SQLAlchemyError
 from pydantic import BaseModel, Field
@@ -248,6 +249,7 @@ def _info_renovacion(db: Session, id_usuario: int, bloquear: bool = False):
 
 
 @router.get("/renovacion/{id_usuario}")
+@avisar_si_falla_la_base("No se pudo cargar la información de tu matrícula. Inténtalo de nuevo en un momento.")
 def obtener_info_renovacion(id_usuario: int, db: Session = Depends(get_db), current_user: dict = Depends(get_current_user)):
     if current_user.get("rol") != "ADMIN" and current_user.get("id") != id_usuario:
         raise HTTPException(status_code=403, detail="No puedes acceder a esta información")
@@ -320,6 +322,7 @@ def obtener_info_renovacion(id_usuario: int, db: Session = Depends(get_db), curr
 
 
 @router.post("/renovacion/", response_model=schemas.SolicitudMatriculaResponse, status_code=status.HTTP_201_CREATED)
+@avisar_si_falla_la_base("No se pudo completar tu solicitud. Recarga la página para ver cómo quedó antes de volver a intentarlo.")
 def solicitar_renovacion(data: schemas.SolicitudMatriculaCreate, db: Session = Depends(get_db), current_user: dict = Depends(get_current_user)):
     if current_user.get("rol") != "ALUMNO" or current_user.get("id") != data.id_usuario:
         raise HTTPException(status_code=403, detail="Solo el propio alumno puede solicitar su renovación")
@@ -378,6 +381,7 @@ def solicitar_renovacion(data: schemas.SolicitudMatriculaCreate, db: Session = D
 # --- GESTIÓN DE RENOVACIONES (ADMIN) ---
 
 @router.get("/renovacion-solicitudes/")
+@avisar_si_falla_la_base("No se pudieron cargar las solicitudes de renovación. Inténtalo de nuevo en un momento.")
 def listar_solicitudes_renovacion(
     estado: Optional[str] = None,
     anio_destino: Optional[str] = None,
@@ -470,6 +474,7 @@ def listar_solicitudes_renovacion(
 
 
 @router.patch("/renovacion-solicitudes/{id_solicitud}/decidir", dependencies=[Depends(requiere_permiso("gestion_estudiantes", "renovaciones", "editar"))])
+@avisar_si_falla_la_base("No se pudo completar la operación. Recarga la página para ver cómo quedó antes de volver a intentarlo.")
 def decidir_solicitud_renovacion(
     id_solicitud: int,
     decision: schemas.DecisionRenovacion,
@@ -707,6 +712,7 @@ def crear_exoneracion(exoneracion: schemas.ExoneracionCreate, db: Session = Depe
 # --- CONTROL Y RETIRO DE NO RENOVADOS (ADMIN) ---
 
 @router.get("/no-renovados/")
+@avisar_si_falla_la_base("No se pudo cargar la lista de alumnos sin renovar. Inténtalo de nuevo en un momento.")
 def listar_no_renovados(
     db: Session = Depends(get_db),
     current_user: dict = Depends(get_current_user)
@@ -936,6 +942,7 @@ def _http(e: ErrorMatricula) -> HTTPException:
 
 
 @router.get("/opciones-inscripcion")
+@avisar_si_falla_la_base("No se pudieron cargar los años y secciones. Inténtalo de nuevo en un momento.")
 def opciones_inscripcion(
     id_anio: Optional[str] = None,
     id_grado: Optional[int] = None,
@@ -973,6 +980,7 @@ def opciones_inscripcion(
 
 
 @router.get("/renovacion-manual/vista-previa")
+@avisar_si_falla_la_base("No se pudieron revisar los datos y pagos del alumno. Inténtalo de nuevo en un momento.")
 def vista_previa_renovacion_manual(
     id_alumno: int,
     id_anio_destino: str,

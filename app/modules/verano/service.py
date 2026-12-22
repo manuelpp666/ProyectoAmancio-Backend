@@ -242,6 +242,51 @@ def evaluar_cierre_anio(db: Session, id_anio: str, con_correos: bool = True,
     return _evaluar_cierre_regular(db, anio, nota_minima, con_correos, commit)
 
 
+# El único curso del que se exonera de verdad. Los docentes han marcado como
+# exonerados a alumnos de Inglés, Historia o Gramática: esos cursos siguen
+# contando para saber quién desaprueba (decisión del colegio, dic. 2026).
+CURSO_EXONERABLE = "Religión"
+
+
+def _cursos_exonerados(db: Session, id_anio: str) -> dict:
+    """{id_matricula: {id_curso}} de los exonerados de Religión de ese año."""
+    exonerados: dict = {}
+    for id_mat, id_curso in (
+        db.query(mn_models.ExoneracionCurso.id_matricula, mn_models.ExoneracionCurso.id_curso)
+        .join(en_models.Matricula,
+              en_models.Matricula.id_matricula == mn_models.ExoneracionCurso.id_matricula)
+        .join(ac_models.Curso, ac_models.Curso.id_curso == mn_models.ExoneracionCurso.id_curso)
+        .filter(en_models.Matricula.id_anio_escolar == id_anio,
+                ac_models.Curso.nombre == CURSO_EXONERABLE).all()
+    ):
+        exonerados.setdefault(id_mat, set()).add(id_curso)
+    return exonerados
+
+
+def _desaprobados_por_recuperar(db: Session, id_alumno: int):
+    """Consulta de sus cursos desaprobados que aún cuentan.
+
+    Deja fuera Religión si ese año está exonerado, también si la exoneración
+    se registró después del cierre.
+    """
+    from . import models as vr_models
+    cd = vr_models.CursoDesaprobado
+    exonerado = (
+        db.query(mn_models.ExoneracionCurso.id_exoneracion_curso)
+        .join(en_models.Matricula,
+              en_models.Matricula.id_matricula == mn_models.ExoneracionCurso.id_matricula)
+        .join(ac_models.Curso, ac_models.Curso.id_curso == mn_models.ExoneracionCurso.id_curso)
+        .filter(ac_models.Curso.nombre == CURSO_EXONERABLE,
+                en_models.Matricula.id_alumno == cd.id_alumno,
+                en_models.Matricula.id_anio_escolar == cd.id_anio_escolar,
+                mn_models.ExoneracionCurso.id_curso == cd.id_curso)
+        .correlate(cd).exists()
+    )
+    return db.query(cd).filter(cd.id_alumno == id_alumno,
+                               cd.recuperado == False,  # noqa: E712
+                               ~exonerado)
+
+
 def _evaluar_cierre_regular(db: Session, anio, nota_minima: Decimal, con_correos: bool = True,
                             commit: bool = True) -> dict:
     matriculas = db.query(en_models.Matricula).options(
@@ -254,6 +299,7 @@ def _evaluar_cierre_regular(db: Session, anio, nota_minima: Decimal, con_correos
 
     resumen = {"promovidos": 0, "requieren_nivelacion": 0, "repiten": 0, "evaluados": 0}
     correos = []
+    exonerados = _cursos_exonerados(db, anio.id_anio_escolar)
 
     for mat in matriculas:
         grado = mat.grado
@@ -266,7 +312,12 @@ def _evaluar_cierre_regular(db: Session, anio, nota_minima: Decimal, con_correos
         ).all()
 
         desaprobados = []
+        exo = exonerados.get(mat.id_matricula, set())
         for rn in resumenes:
+            # Exonerado de Religión: no la aprueba ni la desaprueba. Suele tener 0:
+            # al cerrar el bimestre se le pone por no haber entregado tareas.
+            if rn.id_curso in exo:
+                continue
             if rn.promedio_final is None:
                 continue
             if rn.promedio_final < nota_minima:
@@ -299,10 +350,8 @@ def _evaluar_cierre_regular(db: Session, anio, nota_minima: Decimal, con_correos
         # Acumulado (solo secundaria) = desaprobados no recuperados del nivel
         acumulado = total_anio
         if nivel == "SECUNDARIA":
-            acumulado = db.query(vr_models.CursoDesaprobado).filter(
-                vr_models.CursoDesaprobado.id_alumno == mat.id_alumno,
+            acumulado = _desaprobados_por_recuperar(db, mat.id_alumno).filter(
                 vr_models.CursoDesaprobado.nivel == "SECUNDARIA",
-                vr_models.CursoDesaprobado.recuperado == False,  # noqa: E712
             ).count()
 
         # Clasificación
@@ -426,19 +475,11 @@ def ultima_evaluacion(db: Session, id_alumno: int, id_anio_origen: str = None):
 
 
 def tiene_desaprobados_pendientes(db: Session, id_alumno: int) -> bool:
-    from . import models as vr_models
-    return db.query(vr_models.CursoDesaprobado).filter(
-        vr_models.CursoDesaprobado.id_alumno == id_alumno,
-        vr_models.CursoDesaprobado.recuperado == False,  # noqa: E712
-    ).count() > 0
+    return _desaprobados_por_recuperar(db, id_alumno).count() > 0
 
 
 def cursos_desaprobados_pendientes(db: Session, id_alumno: int):
-    from . import models as vr_models
-    return db.query(vr_models.CursoDesaprobado).filter(
-        vr_models.CursoDesaprobado.id_alumno == id_alumno,
-        vr_models.CursoDesaprobado.recuperado == False,  # noqa: E712
-    ).all()
+    return _desaprobados_por_recuperar(db, id_alumno).all()
 
 
 # ---------------------------------------------------------------------------

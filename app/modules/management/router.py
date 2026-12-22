@@ -8,6 +8,7 @@ from sqlalchemy.exc import OperationalError, ProgrammingError, SQLAlchemyError
 from typing import List, Optional
 from datetime import datetime, date, timedelta
 from app.db.database import get_db
+from app.core.util.errores_bd import avisar_si_falla_la_base
 from app.core.util.permisos import exigir_permiso, requiere_permiso
 from app.modules.academic import models as models_ac
 from app.modules.academic import consultas as consultas_ac
@@ -721,6 +722,7 @@ def obtener_resumen_notas_estudiante(
 
 
 @router.post("/cerrar-bimestre/{id_carga}/{bimestre}")
+@avisar_si_falla_la_base("No se pudo cerrar el bimestre y no se guardó ninguna nota. Inténtalo de nuevo en un momento.")
 def cerrar_notas_bimestre(
     id_carga: int, 
     bimestre: int, 
@@ -729,6 +731,8 @@ def cerrar_notas_bimestre(
 ):
     if current_user.get("rol") != "DOCENTE":
         raise HTTPException(status_code=403, detail="No puedes modificar esta información.")
+    if bimestre not in (1, 2, 3, 4):
+        raise HTTPException(status_code=400, detail="El bimestre debe ser del 1 al 4.")
     # 1. Obtener la carga académica y validar existencia
     carga = db.query(models_mn.CargaAcademica).filter(
         models_mn.CargaAcademica.id_carga_academica == id_carga
@@ -819,16 +823,14 @@ def cerrar_notas_bimestre(
         # Asignar la nota al campo correspondiente según el bimestre
         setattr(resumen, f"nota_bimestre{bimestre}", promedio_redondeado)
 
-        # --- RECALCULAR PROMEDIO FINAL (Lógica de 25% por bimestre) ---
-        # Si la nota es None (porque no se ha cursado el bimestre), la tratamos como 0.0
-        b1 = float(resumen.nota_bimestre1 or 0.0)
-        b2 = float(resumen.nota_bimestre2 or 0.0)
-        b3 = float(resumen.nota_bimestre3 or 0.0)
-        b4 = float(resumen.nota_bimestre4 or 0.0)
-
-        # El promedio final es la suma de los 4 bimestres dividida entre 4
-        # (Es equivalente a: B1*0.25 + B2*0.25 + B3*0.25 + B4*0.25)
-        resumen.promedio_final = round((b1 + b2 + b3 + b4) / 4.0, 2)
+        # --- RECALCULAR PROMEDIO FINAL ---
+        # Media de los bimestres que TIENEN nota, igual que la libreta. Uno sin
+        # nota no cuenta como 0: al que ingresó tarde le hundía el promedio, y
+        # en verano (una sola nota) lo dividía entre 4. Un 0 puesto sí cuenta.
+        con_nota = [float(n) for n in (resumen.nota_bimestre1, resumen.nota_bimestre2,
+                                       resumen.nota_bimestre3, resumen.nota_bimestre4)
+                    if n is not None]
+        resumen.promedio_final = round(sum(con_nota) / len(con_nota), 2)
 
     db.commit()
 

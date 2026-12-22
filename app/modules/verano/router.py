@@ -5,6 +5,7 @@ from typing import List, Optional
 from datetime import date
 
 from app.db.database import get_db
+from app.core.util.errores_bd import avisar_si_falla_la_base
 from app.core.util.permisos import requiere_permiso
 from app.core.util.security import get_current_user
 from app.core.util.email import enviar_correos
@@ -204,6 +205,7 @@ def _registrar_cursos_solicitud(db: Session, id_solicitud: int, cursos_ids, tall
 # Interno (panel del estudiante)
 # ---------------------------------------------------------------------------
 @router.get("/estado-inscripcion/{id_usuario}")
+@avisar_si_falla_la_base("No se pudo cargar tu situación para el verano. Inténtalo de nuevo en un momento.")
 def estado_inscripcion_interno(id_usuario: int, db: Session = Depends(get_db),
                                current_user: dict = Depends(get_current_user)):
     if current_user.get("rol") != "ADMIN" and current_user.get("id") != id_usuario:
@@ -264,6 +266,7 @@ def estado_inscripcion_interno(id_usuario: int, db: Session = Depends(get_db),
 
 
 @router.post("/inscribir-interno", status_code=status.HTTP_201_CREATED)
+@avisar_si_falla_la_base("No se pudo registrar la inscripción. Inténtalo de nuevo en un momento.")
 def inscribir_interno(datos: schemas.InscripcionVeranoInterno, background_tasks: BackgroundTasks,
                       db: Session = Depends(get_db), current_user: dict = Depends(get_current_user)):
     if current_user.get("rol") != "ALUMNO" or current_user.get("id") != datos.id_usuario:
@@ -456,6 +459,7 @@ def admitir_solicitud(id_solicitud: int, db: Session = Depends(get_db),
 
 
 @router.post("/evaluar-cierre/{id_anio}", dependencies=[Depends(requiere_permiso("academico", "estructura", "editar"))])
+@avisar_si_falla_la_base("No se pudo evaluar el año y no se guardó ningún resultado. Inténtalo de nuevo en un momento.")
 def evaluar_cierre(id_anio: str, background: BackgroundTasks, db: Session = Depends(get_db),
                    current_user: dict = Depends(get_current_user)):
     """Ejecuta la evaluación de fin de año (desaprobados / clasificación / correos)."""

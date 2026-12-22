@@ -217,64 +217,17 @@ def datos(db: Session, id_anio: str, retirados: bool = False) -> Optional[dict]:
 # ---------------------------------------------------------------------------
 # Excel
 # ---------------------------------------------------------------------------
-GUINDA, AZUL, CREMA, GRIS = "701C32", "093E7A", "FFF1E3", "D9D9D9"
-
-
 def excel(rep: dict, nombre_hoja) -> io.BytesIO:
     """Una hoja «Resumen» y una hoja por sección, listas para imprimir.
 
     `nombre_hoja(texto, usados)` da un nombre de hoja válido y sin repetir.
     """
     from openpyxl import Workbook
-    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
-    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
     from openpyxl.utils import get_column_letter
+    from app.modules.reportes.hoja import (
+        AZUL, CREMA, GUINDA, blanca, cabecera, centro, imprimir, izquierda, negrita, notas_al_pie, poner,
+    )
 
-    lado = Side(style="thin", color=GRIS)
-    borde = Border(top=lado, bottom=lado, left=lado, right=lado)
-    relleno = lambda c: PatternFill("solid", start_color=c, end_color=c)
-    centro = Alignment(horizontal="center", vertical="center", wrap_text=True)
-    izquierda = Alignment(horizontal="left", vertical="center", wrap_text=True)
-
-    def poner(ws, fila, col, valor, fuente=None, fondo=None, alinear=izquierda):
-        c = ws.cell(fila, col)
-        if isinstance(valor, str):
-            valor = ILLEGAL_CHARACTERS_RE.sub("", valor)
-            c.value = valor
-            # Los nombres los escribe la gente en formularios públicos: uno que
-            # empiece por «=» no puede convertirse en una fórmula.
-            c.data_type = "s"
-        else:
-            c.value = valor
-            if isinstance(valor, dt.date):
-                c.number_format = "dd/mm/yyyy"
-        c.font = fuente or Font(name="Calibri", size=10)
-        if fondo:
-            c.fill = relleno(fondo)
-        c.alignment, c.border = alinear, borde
-        return c
-
-    def cabecera(ws, titulo, subtitulo, columnas):
-        fin = get_column_letter(columnas)
-        ws.merge_cells(f"A1:{fin}1")
-        ws.merge_cells(f"A2:{fin}2")
-        ws["A1"], ws["A2"] = titulo, subtitulo
-        ws["A1"].font = Font(name="Calibri", size=15, bold=True, color=GUINDA)
-        ws["A1"].fill = relleno(CREMA)
-        ws["A1"].alignment = centro
-        ws["A2"].font = Font(name="Calibri", size=10, color="595959")
-        ws.row_dimensions[1].height = 28
-
-    def imprimir(ws, filas_titulo):
-        ws.page_setup.orientation = "landscape"
-        ws.page_setup.paperSize = ws.PAPERSIZE_A4
-        ws.sheet_properties.pageSetUpPr.fitToPage = True
-        ws.page_setup.fitToWidth, ws.page_setup.fitToHeight = 1, 0
-        ws.print_title_rows = filas_titulo
-        ws.page_margins.left = ws.page_margins.right = 0.4
-
-    blanca = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
-    negrita = Font(name="Calibri", size=10, bold=True, color=GUINDA)
     anio = f"{rep['anio']}{' (verano)' if rep['tipo'] == 'VERANO' else ''}"
     generado = f"Generado el {dt.date.today():%d/%m/%Y}"
 
@@ -301,16 +254,11 @@ def excel(rep: dict, nombre_hoja) -> io.BytesIO:
         notas.append("«Pendientes de pago» ya están contados en «Matriculados»: aún deben la vacante o la matrícula.")
     if any(x["situacion"] == RETIRADO for g in rep["secciones"] for x in g["alumnos"]):
         notas.append("Los retirados aparecen en su sección, pero no se cuentan en los totales.")
-    for i, n in enumerate(notas, f + 2):
-        ws.merge_cells(start_row=i, start_column=1, end_row=i, end_column=4)
-        ws.cell(i, 1, n).font = Font(name="Calibri", size=9, italic=True, color="595959")
-        ws.cell(i, 1).alignment = izquierda
-        ws.row_dimensions[i].height = 26
+    notas_al_pie(ws, f + 2, notas, 4)
     for letra, ancho in zip("ABCD", (16, 34, 15, 20)):
         ws.column_dimensions[letra].width = ancho
     ws.freeze_panes = "A5"
-    imprimir(ws, "4:4")
-    ws.page_setup.orientation = "portrait"
+    imprimir(ws, "4:4", horizontal=False)
 
     for g in rep["secciones"]:
         # (título, ancho, valor, centrado)

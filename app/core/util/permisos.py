@@ -30,11 +30,16 @@ LO QUE SE COMPRUEBA AQUÍ
     propia ruta, como siempre.
 """
 
+import logging
+
 from fastapi import Depends, HTTPException, Request, status
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.util.security import get_current_user
 from app.db.database import get_db
+
+logger = logging.getLogger("permisos")
 
 ACCIONES = ("agregar", "editar", "eliminar")
 # Acción propia de «Renovaciones de Matrícula»: renovar a mano a quien debe.
@@ -83,6 +88,7 @@ CATALOGO = {
     "reportes": {
         "deudores": _pestana(),
         "matriculados": _pestana(),
+        "desaprobados": _pestana(),
     },
     "academico": {
         "estructura": _pestana(*ACCIONES),
@@ -121,6 +127,7 @@ CATALOGO = {
 HEREDADOS = {
     ("reportes", "deudores"): ("tramites_finanzas", "conciliacion"),
     ("reportes", "matriculados"): ("gestion_estudiantes", "estudiantes"),
+    ("reportes", "desaprobados"): ("gestion_estudiantes", "notas"),
 }
 
 # Acciones nuevas en una pestaña que ya existía. Sin esto, a quien tenía la
@@ -170,6 +177,7 @@ ETIQUETAS = {
     "reportes": "Reportes",
     "reportes.deudores": "Lista de Deudores",
     "reportes.matriculados": "Estudiantes Matriculados",
+    "reportes.desaprobados": "Alumnos Desaprobados",
     "academico": "Cursos y Materias",
     "academico.estructura": "Estructura Escolar",
     "academico.horarios": "Gestión de Horarios",
@@ -358,8 +366,17 @@ def puede(db: Session, current_user: dict, *ruta: str) -> bool:
 
 
 def exigir_permiso(db: Session, current_user: dict, *ruta: str) -> None:
-    """Lanza 403 si el ADMIN de la sesión no tiene ese permiso."""
-    if not puede(db, current_user, *ruta):
+    """Lanza 403 si el ADMIN de la sesión no tiene ese permiso, y 503 si no se
+    puede comprobar: ante la duda no se deja pasar."""
+    try:
+        tiene = puede(db, current_user, *ruta)
+    except SQLAlchemyError as e:
+        db.rollback()
+        logger.error("No se pudieron leer los permisos del usuario %s: %s",
+                     current_user.get("id"), str(e).splitlines()[0][:200])
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                            detail="No se pudieron comprobar tus permisos. Inténtalo de nuevo en un momento.")
+    if not tiene:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_mensaje(ruta))
 
 
